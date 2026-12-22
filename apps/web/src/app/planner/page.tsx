@@ -59,26 +59,34 @@ function PlannerContent() {
   const { destinations, saveTrip, user } = useApp();
 
   const published = useMemo(
-    () => destinations.filter((d) => d.publishedStatus === 'published'),
+    () =>
+      destinations
+        .filter((d) => d.publishedStatus === 'published')
+        .sort((a, b) => a.name.localeCompare(b.name)),
     [destinations]
   );
 
-  const initialDestSlug = searchParams.get('destination') ?? 'darjeeling';
-  const initialOrigin = searchParams.get('origin') ?? 'Kolkata';
-  const initialDays = Number(searchParams.get('days')) || 4;
-  const initialPax = Number(searchParams.get('pax')) || 2;
-  const initialBudget = Number(searchParams.get('budget')) || 32000;
+  const initialDestSlug = searchParams.get('destination') ?? '';
+  const initialOrigin = searchParams.get('origin') ?? '';
+  const rawDays = searchParams.get('days');
+  const rawPax = searchParams.get('pax');
+  const rawBudget = searchParams.get('budget');
+  const initialDays: number | '' = rawDays ? Math.max(1, Math.min(14, Number(rawDays) || 1)) : '';
+  const initialPax: number | '' = rawPax ? Math.max(1, Math.min(30, Number(rawPax) || 1)) : '';
+  const initialBudget: number | '' = rawBudget ? Math.max(1000, Number(rawBudget) || 1000) : '';
   const initialStyle = (searchParams.get('style') as TravelStyle) || 'balanced';
   const initialPace = (searchParams.get('pace') as TripPace) || 'moderate';
 
   const [destinationSlug, setDestinationSlug] = useState(initialDestSlug);
   const [startLocation, setStartLocation] = useState(initialOrigin);
-  const [durationDays, setDurationDays] = useState(Math.max(1, Math.min(14, initialDays)));
-  const [travellerCount, setTravellerCount] = useState(Math.max(1, Math.min(30, initialPax)));
-  const [totalBudget, setTotalBudget] = useState(Math.max(1000, initialBudget));
+  const [durationDays, setDurationDays] = useState<number>(initialDays === '' ? 0 : initialDays);
+  const [travellerCount, setTravellerCount] = useState<number>(initialPax === '' ? 0 : initialPax);
+  const [totalBudget, setTotalBudget] = useState<number>(initialBudget === '' ? 0 : initialBudget);
   const [travelStyle, setTravelStyle] = useState<TravelStyle>(initialStyle);
   const [pace, setPace] = useState<TripPace>(initialPace);
-  const [splitFriends, setSplitFriends] = useState(Math.max(1, Math.min(12, initialPax)));
+  const [splitFriends, setSplitFriends] = useState<number>(
+    initialPax === '' ? 2 : Math.max(1, Math.min(12, initialPax))
+  );
   const [selectedTransport, setSelectedTransport] = useState<TransportMode | null>(null);
   const [startDate, setStartDate] = useState('');
   const [tripName, setTripName] = useState('');
@@ -103,26 +111,6 @@ function PlannerContent() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [genStep, setGenStep] = useState(0);
 
-  // Auto-fill starting city & travel style from saved traveller preferences if not overridden by URL params
-  useEffect(() => {
-    const hasOriginParam = Boolean(searchParams.get('origin'));
-    const hasStyleParam = Boolean(searchParams.get('style'));
-    if (hasOriginParam && hasStyleParam) return;
-    try {
-      const saved = window.localStorage.getItem('tripnest_traveller_prefs_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved) as { homeCity?: string; preferredStyle?: TravelStyle };
-        if (!hasOriginParam && parsed.homeCity) setStartLocation(parsed.homeCity);
-        if (!hasStyleParam && parsed.preferredStyle) setTravelStyle(parsed.preferredStyle);
-        return;
-      }
-    } catch {
-      // ignore storage errors
-    }
-    if (!hasOriginParam && user?.homeCity) setStartLocation(user.homeCity);
-    if (!hasStyleParam && user?.preferredTravelStyle) setTravelStyle(user.preferredTravelStyle);
-  }, [searchParams, user]);
-
   const GEN_MESSAGES = [
     'Checking curated attractions & hidden gems…',
     'Comparing Flight, Train & Bus routes…',
@@ -130,24 +118,26 @@ function PlannerContent() {
   ];
 
   const selectedDestination = useMemo(
-    () => published.find((d) => d.slug === destinationSlug) ?? published[0],
+    () => (destinationSlug ? published.find((d) => d.slug === destinationSlug) : undefined),
     [published, destinationSlug]
   );
 
   const transportComparison = useMemo(() => {
-    const dest = plan?.destination ?? selectedDestination;
-    if (!dest) return null;
-    return estimateTransportOptions(startLocation, dest, travelStyle);
-  }, [plan, selectedDestination, startLocation, travelStyle]);
+    if (!plan) return null;
+    const origin = plan.startLocation || startLocation;
+    if (!origin.trim()) return null;
+    return estimateTransportOptions(origin, plan.destination, travelStyle);
+  }, [plan, startLocation, travelStyle]);
 
   const activeTransportMode: TransportMode =
     selectedTransport ?? transportComparison?.recommendedMode ?? 'train';
 
   const activeRoutePlan = useMemo(() => {
-    const dest = plan?.destination ?? selectedDestination;
-    if (!dest) return null;
-    return getTravelRouteSteps(startLocation, dest, activeTransportMode, travelStyle);
-  }, [plan, selectedDestination, startLocation, activeTransportMode, travelStyle]);
+    if (!plan) return null;
+    const origin = plan.startLocation || startLocation;
+    if (!origin.trim()) return null;
+    return getTravelRouteSteps(origin, plan.destination, activeTransportMode, travelStyle);
+  }, [plan, startLocation, activeTransportMode, travelStyle]);
 
   const applyTransportMode = (mode: TransportMode) => {
     setSelectedTransport(mode);
@@ -176,10 +166,26 @@ function PlannerContent() {
       setShowLoginModal(true);
       return;
     }
-    const slug = overrideSlug ?? selectedDestination?.slug;
+    const slug = overrideSlug ?? destinationSlug;
     const dest = published.find((d) => d.slug === slug);
     if (!dest) {
-      setErrorMsg('Please choose a valid destination.');
+      setErrorMsg('Please select a destination first.');
+      return;
+    }
+    if (!startLocation.trim()) {
+      setErrorMsg('Please enter your starting city first.');
+      return;
+    }
+    if (!durationDays || durationDays < 1 || durationDays > 14) {
+      setErrorMsg('Please enter trip duration between 1 and 14 days.');
+      return;
+    }
+    if (!travellerCount || travellerCount < 1 || travellerCount > 30) {
+      setErrorMsg('Please enter number of travellers (1–30).');
+      return;
+    }
+    if (!totalBudget || totalBudget < 1000) {
+      setErrorMsg('Please enter a target total budget (at least ₹1,000).');
       return;
     }
 
@@ -265,17 +271,28 @@ function PlannerContent() {
     });
   };
 
+  // Clear results on logout; only auto-run when explicitly sent via AI prompt (?autostart=1)
   useEffect(() => {
-    if (user && selectedDestination && !plan) {
-      void runPlanner(selectedDestination.slug, false);
-    }
     if (!user && plan) {
       setPlan(null);
       setItinerary([]);
       setExpenses([]);
+      return;
+    }
+    if (
+      user &&
+      !plan &&
+      searchParams.get('autostart') === '1' &&
+      destinationSlug &&
+      startLocation.trim() &&
+      durationDays >= 1 &&
+      travellerCount >= 1 &&
+      totalBudget >= 1000
+    ) {
+      void runPlanner(destinationSlug, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDestination, user]);
+  }, [user]);
 
   const liveEstimatedTotal = useMemo(
     () => expenses.reduce((sum, e) => sum + e.estimatedAmount, 0),
@@ -446,6 +463,7 @@ function PlannerContent() {
                   onChange={(e) => setDestinationSlug(e.target.value)}
                   className="w-full rounded-xl border border-line bg-white px-3 py-2.5 text-sm font-medium focus:border-forest focus:outline-none"
                 >
+                  <option value="">Select a destination…</option>
                   {published.map((d) => (
                     <option key={d.slug} value={d.slug}>
                       {d.name} ({d.stateName})
@@ -475,6 +493,7 @@ function PlannerContent() {
                   list="origin-cities"
                   value={startLocation}
                   onChange={(e) => setStartLocation(e.target.value)}
+                  placeholder="e.g., Delhi, Kolkata, Lucknow"
                   className="w-full rounded-xl border border-line px-3 py-2 text-sm focus:border-forest focus:outline-none"
                 />
                 <datalist id="origin-cities">
@@ -493,8 +512,9 @@ function PlannerContent() {
                     type="number"
                     min={1}
                     max={14}
-                    value={durationDays}
-                    onChange={(e) => setDurationDays(Number(e.target.value))}
+                    value={durationDays || ''}
+                    placeholder="e.g., 4"
+                    onChange={(e) => setDurationDays(e.target.value ? Number(e.target.value) : 0)}
                     className="w-full rounded-xl border border-line px-3 py-2 text-sm focus:border-forest focus:outline-none"
                   />
                 </div>
@@ -506,8 +526,13 @@ function PlannerContent() {
                     type="number"
                     min={1}
                     max={30}
-                    value={travellerCount}
-                    onChange={(e) => setTravellerCount(Number(e.target.value))}
+                    value={travellerCount || ''}
+                    placeholder="e.g., 2"
+                    onChange={(e) => {
+                      const val = e.target.value ? Number(e.target.value) : 0;
+                      setTravellerCount(val);
+                      if (val >= 1) setSplitFriends(Math.min(12, val));
+                    }}
                     className="w-full rounded-xl border border-line px-3 py-2 text-sm focus:border-forest focus:outline-none"
                   />
                 </div>
@@ -522,8 +547,9 @@ function PlannerContent() {
                     type="number"
                     min={1000}
                     step={1000}
-                    value={totalBudget}
-                    onChange={(e) => setTotalBudget(Number(e.target.value))}
+                    value={totalBudget || ''}
+                    placeholder="e.g., 25000"
+                    onChange={(e) => setTotalBudget(e.target.value ? Number(e.target.value) : 0)}
                     className="w-full rounded-xl border border-line px-3 py-2 text-sm focus:border-forest focus:outline-none"
                   />
                 </div>
@@ -598,6 +624,29 @@ function PlannerContent() {
                 <Wand2 className="h-4 w-4" />
                 Generate Itinerary
               </button>
+
+              {(destinationSlug || startLocation || durationDays || travellerCount || totalBudget || plan) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDestinationSlug('');
+                    setStartLocation('');
+                    setDurationDays(0);
+                    setTravellerCount(0);
+                    setTotalBudget(0);
+                    setTripName('');
+                    setStartDate('');
+                    setPlan(null);
+                    setItinerary([]);
+                    setExpenses([]);
+                    setSelectedTransport(null);
+                    setErrorMsg('');
+                  }}
+                  className="w-full rounded-xl border border-line bg-white px-4 py-2 text-xs font-semibold text-ink-muted hover:bg-sage hover:text-forest"
+                >
+                  Clear &amp; Start Fresh
+                </button>
+              )}
             </div>
           </div>
 
@@ -662,7 +711,7 @@ function PlannerContent() {
                       </div>
                       <div className="rounded-xl bg-emerald-50 p-4">
                         <p className="text-[11px] text-ink-muted">Day-Wise Plan</p>
-                        <p className="text-xl font-extrabold text-emerald-800">{durationDays} Days</p>
+                        <p className="text-xl font-extrabold text-emerald-800">{durationDays || 4} Days</p>
                       </div>
                     </div>
                     <div className="rounded-xl border border-line p-4">

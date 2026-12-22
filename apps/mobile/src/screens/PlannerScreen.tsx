@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   Alert,
   Animated,
@@ -46,11 +45,15 @@ const PACE_KEYS: TripPace[] = ['relaxed', 'moderate', 'packed'];
 
 export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
   const { destinations, saveTrip, user } = useMobileApp();
-  const [destSlug, setDestSlug] = useState(initialDestinationSlug ?? 'darjeeling');
-  const [startLocation, setStartLocation] = useState('Kolkata');
-  const [days, setDays] = useState('4');
-  const [pax, setPax] = useState('2');
-  const [budget, setBudget] = useState('32000');
+  const sortedDestinations = useMemo(
+    () => [...destinations].sort((a, b) => a.name.localeCompare(b.name)),
+    [destinations]
+  );
+  const [destSlug, setDestSlug] = useState(initialDestinationSlug ?? '');
+  const [startLocation, setStartLocation] = useState('');
+  const [days, setDays] = useState('');
+  const [pax, setPax] = useState('');
+  const [budget, setBudget] = useState('');
   const [style, setStyle] = useState<TravelStyle>('balanced');
   const [pace, setPace] = useState<TripPace>('moderate');
   const [splitFriends, setSplitFriends] = useState(2);
@@ -60,23 +63,6 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
   const [isGenerating, setIsGenerating] = useState(false);
   const [genText, setGenText] = useState('Checking curated attractions & hidden gems…');
   const spinAnim = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    void AsyncStorage.getItem('tripnest_traveller_prefs_v1').then((raw) => {
-      if (raw) {
-        try {
-          const parsed = JSON.parse(raw) as { homeCity?: string; preferredStyle?: TravelStyle };
-          if (parsed.homeCity) setStartLocation(parsed.homeCity);
-          if (parsed.preferredStyle) setStyle(parsed.preferredStyle);
-          return;
-        } catch {
-          // ignore
-        }
-      }
-      if (user?.homeCity) setStartLocation(user.homeCity);
-      if (user?.preferredTravelStyle) setStyle(user.preferredTravelStyle);
-    });
-  }, [user]);
 
   useEffect(() => {
     if (!isGenerating) {
@@ -108,23 +94,26 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
   }, [user, plan]);
 
   const selectedDest = useMemo(
-    () => destinations.find((d) => d.slug === destSlug) ?? destinations[0],
-    [destinations, destSlug]
+    () => (destSlug ? sortedDestinations.find((d) => d.slug === destSlug) : undefined),
+    [sortedDestinations, destSlug]
   );
 
   const transport = useMemo(
-    () => (selectedDest ? estimateTransportOptions(startLocation, selectedDest, style) : null),
-    [selectedDest, startLocation, style]
+    () =>
+      plan && plan.startLocation.trim()
+        ? estimateTransportOptions(plan.startLocation, plan.destination, style)
+        : null,
+    [plan, style]
   );
 
   const activeMode: TransportMode = selectedMode ?? transport?.recommendedMode ?? 'train';
 
   const routePlan = useMemo(
     () =>
-      selectedDest
-        ? getTravelRouteSteps(startLocation, selectedDest, activeMode, style)
+      plan && plan.startLocation.trim()
+        ? getTravelRouteSteps(plan.startLocation, plan.destination, activeMode, style)
         : null,
-    [selectedDest, startLocation, activeMode, style]
+    [plan, activeMode, style]
   );
 
   const displayedExpenses = useMemo(() => {
@@ -154,7 +143,29 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
       setShowLoginModal(true);
       return;
     }
-    if (!selectedDest) return;
+    if (!selectedDest) {
+      Alert.alert('Select Destination', 'Please choose a destination first.');
+      return;
+    }
+    if (!startLocation.trim()) {
+      Alert.alert('Starting City Missing', 'Please enter your starting city first.');
+      return;
+    }
+    const numDays = Number(days);
+    const numPax = Number(pax);
+    const numBudget = Number(budget);
+    if (!numDays || numDays < 1 || numDays > 14) {
+      Alert.alert('Invalid Days', 'Please enter trip duration between 1 and 14 days.');
+      return;
+    }
+    if (!numPax || numPax < 1 || numPax > 30) {
+      Alert.alert('Invalid Travellers', 'Please enter number of travellers (1–30).');
+      return;
+    }
+    if (!numBudget || numBudget < 1000) {
+      Alert.alert('Invalid Budget', 'Please enter a target total budget (at least ₹1,000).');
+      return;
+    }
     setGenText('Checking curated attractions & hidden gems…');
     setIsGenerating(true);
 
@@ -165,14 +176,15 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
       clearTimeout(t2);
       const generated = generateTripPlan(selectedDest, {
         destinationSlug: selectedDest.slug,
-        startLocation,
-        durationDays: Number(days) || 3,
-        travellerCount: Number(pax) || 2,
-        totalBudget: Number(budget) || 25000,
+        startLocation: startLocation.trim(),
+        durationDays: numDays,
+        travellerCount: numPax,
+        totalBudget: numBudget,
         travelStyle: style,
         pace,
         includeHiddenGems: true,
       });
+      setSplitFriends(Math.max(1, Math.min(12, numPax)));
       setPlan(generated);
       setIsGenerating(false);
     }, 1850);
@@ -222,7 +234,7 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
       <View style={styles.card}>
         <Text style={styles.label}>Destination</Text>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chips}>
-          {destinations.map((d) => (
+          {sortedDestinations.map((d) => (
             <Pressable
               key={d.slug}
               style={[styles.chip, destSlug === d.slug && styles.chipActive]}
@@ -250,6 +262,7 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
               value={days}
               onChangeText={setDays}
               keyboardType="number-pad"
+              placeholder="e.g., 4"
               style={styles.input}
             />
           </View>
@@ -259,6 +272,7 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
               value={pax}
               onChangeText={setPax}
               keyboardType="number-pad"
+              placeholder="e.g., 2"
               style={styles.input}
             />
           </View>
@@ -268,6 +282,7 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
               value={budget}
               onChangeText={setBudget}
               keyboardType="number-pad"
+              placeholder="e.g., 25000"
               style={styles.input}
             />
           </View>

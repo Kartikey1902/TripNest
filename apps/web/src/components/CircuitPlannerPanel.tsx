@@ -30,11 +30,16 @@ export function CircuitPlannerPanel({
   isLoggedIn,
   onRequireLogin,
 }: Props) {
-  const [selectedSlugs, setSelectedSlugs] = useState<string[]>(['haridwar', 'rishikesh', 'mussoorie']);
-  const [startLocation, setStartLocation] = useState(defaultOrigin || 'Delhi');
-  const [totalDays, setTotalDays] = useState(6);
-  const [travellerCount, setTravellerCount] = useState(2);
-  const [totalBudget, setTotalBudget] = useState(40000);
+  const sortedDestinations = useMemo(
+    () => [...destinations].sort((a, b) => a.name.localeCompare(b.name)),
+    [destinations]
+  );
+
+  const [selectedSlugs, setSelectedSlugs] = useState<string[]>([]);
+  const [startLocation, setStartLocation] = useState('');
+  const [totalDays, setTotalDays] = useState<number>(0);
+  const [travellerCount, setTravellerCount] = useState<number>(0);
+  const [totalBudget, setTotalBudget] = useState<number>(0);
   const [travelStyle, setTravelStyle] = useState<TravelStyle>(defaultStyle || 'balanced');
   const [pace, setPace] = useState<TripPace>('moderate');
   const [addSlug, setAddSlug] = useState('');
@@ -43,14 +48,14 @@ export function CircuitPlannerPanel({
   const selectedDestinations = useMemo(
     () =>
       selectedSlugs
-        .map((slug) => destinations.find((d) => d.slug === slug))
+        .map((slug) => sortedDestinations.find((d) => d.slug === slug))
         .filter((d): d is Destination => Boolean(d)),
-    [selectedSlugs, destinations]
+    [selectedSlugs, sortedDestinations]
   );
 
   const availableToAdd = useMemo(
-    () => destinations.filter((d) => !selectedSlugs.includes(d.slug)),
-    [destinations, selectedSlugs]
+    () => sortedDestinations.filter((d) => !selectedSlugs.includes(d.slug)),
+    [sortedDestinations, selectedSlugs]
   );
 
   const applyTemplate = (templateId: string) => {
@@ -87,10 +92,10 @@ export function CircuitPlannerPanel({
     if (selectedDestinations.length < 2) return;
     const plan = generateCircuitPlan({
       stops: selectedDestinations,
-      startLocation,
-      totalDays,
-      travellerCount,
-      totalBudget,
+      startLocation: startLocation.trim() || 'Delhi',
+      totalDays: Math.max(selectedDestinations.length, totalDays || selectedDestinations.length * 2),
+      travellerCount: Math.max(1, travellerCount || 2),
+      totalBudget: Math.max(1000, totalBudget || 30000),
       travelStyle,
       pace,
     });
@@ -219,6 +224,7 @@ export function CircuitPlannerPanel({
               list="circuit-hubs"
               value={startLocation}
               onChange={(e) => setStartLocation(e.target.value)}
+              placeholder="e.g., Delhi, Kolkata"
               className="mt-1.5 w-full rounded-xl border border-line px-3 py-2 text-sm"
             />
             <datalist id="circuit-hubs">
@@ -231,10 +237,11 @@ export function CircuitPlannerPanel({
             <label className="text-xs font-bold text-forest">Total Days</label>
             <input
               type="number"
-              min={selectedSlugs.length}
+              min={Math.max(2, selectedSlugs.length)}
               max={14}
-              value={totalDays}
-              onChange={(e) => setTotalDays(Math.max(selectedSlugs.length, Math.min(14, Number(e.target.value) || 4)))}
+              value={totalDays || ''}
+              placeholder="e.g., 6"
+              onChange={(e) => setTotalDays(e.target.value ? Math.min(14, Number(e.target.value)) : 0)}
               className="mt-1.5 w-full rounded-xl border border-line px-3 py-2 text-sm"
             />
           </div>
@@ -244,8 +251,9 @@ export function CircuitPlannerPanel({
               type="number"
               min={1}
               max={20}
-              value={travellerCount}
-              onChange={(e) => setTravellerCount(Math.max(1, Math.min(20, Number(e.target.value) || 2)))}
+              value={travellerCount || ''}
+              placeholder="e.g., 2"
+              onChange={(e) => setTravellerCount(e.target.value ? Math.min(20, Number(e.target.value)) : 0)}
               className="mt-1.5 w-full rounded-xl border border-line px-3 py-2 text-sm"
             />
           </div>
