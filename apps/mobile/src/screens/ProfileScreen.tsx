@@ -149,17 +149,12 @@ export function ProfileScreen() {
         />
         <View style={styles.heroOverlay} />
         <View style={styles.heroInner}>
-          <View style={styles.statusPill}>
-            <View
-              style={[
-                styles.statusDot,
-                { backgroundColor: backendMode === 'supabase' ? '#34d399' : brandColors.amber },
-              ]}
-            />
-            <Text style={styles.statusText}>
-              {backendMode === 'supabase' ? 'Supabase Connected' : 'Local Demo Mode'}
-            </Text>
-          </View>
+          {backendMode !== 'supabase' && (
+            <View style={styles.statusPill}>
+              <View style={[styles.statusDot, { backgroundColor: brandColors.amber }]} />
+              <Text style={styles.statusText}>Local Demo Mode</Text>
+            </View>
+          )}
 
           <Text style={styles.heroBrand}>TRIPNEST</Text>
           <Text style={styles.heroHeading}>

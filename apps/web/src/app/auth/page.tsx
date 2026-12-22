@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   ArrowRight,
   Bookmark,
@@ -42,6 +43,7 @@ const SHOWCASE_SLIDES = [
 ];
 
 export default function AuthPage() {
+  const router = useRouter();
   const {
     backendMode,
     user,
@@ -120,7 +122,7 @@ export default function AuthPage() {
       const client = getSupabaseClient();
       if (client && isSupabaseConfigured) {
         if (mode === 'signup') {
-          const { error } = await client.auth.signUp({
+          const { data, error } = await client.auth.signUp({
             email: email.trim(),
             password,
             options: {
@@ -129,19 +131,28 @@ export default function AuthPage() {
             },
           });
           if (error) throw error;
+          await refreshData();
+          if (data.session) {
+            setStatusMsg('Account created! Taking you to Home…');
+            router.push('/');
+            return;
+          }
           setMode('signin');
           setStatusMsg(
             'Account created! Open the confirmation email and tap Confirm. If you confirm on your phone, just return to this laptop tab and click Sign In right after — your account will already be verified.'
           );
+          return;
         } else {
           const { error } = await client.auth.signInWithPassword({
             email: email.trim(),
             password,
           });
           if (error) throw error;
-          setStatusMsg('Welcome back! Syncing your saved trips and favourites…');
+          await refreshData();
+          setStatusMsg('Welcome back! Taking you to Home…');
+          router.push('/');
+          return;
         }
-        await refreshData();
       } else {
         signInDemo({
           id: 'demo-user',
@@ -152,7 +163,8 @@ export default function AuthPage() {
           homeCity: homeCity.trim() || 'Kolkata',
           isAdmin: true,
         });
-        setStatusMsg('Signed in to local preview profile.');
+        setStatusMsg('Signed in! Taking you to Home…');
+        router.push('/');
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
@@ -262,17 +274,7 @@ export default function AuthPage() {
 
           {/* Right Form / Profile Panel */}
           <div className="flex flex-col justify-center p-7 sm:p-10">
-            {/* Status Pill */}
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-2 rounded-full border border-line bg-sage/80 px-3 py-1 text-[11px] font-semibold text-forest">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    backendMode === 'supabase' ? 'bg-emerald-500 animate-pulse' : 'bg-amber'
-                  }`}
-                />
-                {backendMode === 'supabase' ? 'Supabase Auth Connected' : 'Local Demo Mode'}
-              </span>
-
+            <div className="flex items-center justify-end">
               <Link
                 href="/destinations"
                 className="text-xs font-semibold text-ink-muted hover:text-forest"
