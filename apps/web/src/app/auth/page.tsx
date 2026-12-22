@@ -124,12 +124,14 @@ export default function AuthPage() {
             email: email.trim(),
             password,
             options: {
+              emailRedirectTo: `${window.location.origin}/auth/confirmed`,
               data: { full_name: fullName.trim() || email.split('@')[0] },
             },
           });
           if (error) throw error;
+          setMode('signin');
           setStatusMsg(
-            'Account created! Check your email to confirm your address, or sign in right away if confirmation is disabled.'
+            'Account created! Open the confirmation email and tap Confirm. If you confirm on your phone, just stay on this laptop tab and click Sign In right after — your account will already be verified.'
           );
         } else {
           const { error } = await client.auth.signInWithPassword({
