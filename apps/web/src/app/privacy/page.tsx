@@ -39,10 +39,12 @@ export default function PrivacyPage() {
         <section>
           <h2 className="text-base font-bold text-forest">3. Advertising &amp; Affiliate Disclosure</h2>
           <p className="mt-2">
-            TripNest launches as a free discovery service. In future phases, clearly labelled display
-            ads (e.g., AdSense / AdMob), sponsored placements, or affiliate referral links may be
-            introduced to support operations. Sponsored or affiliate links will always be disclosed
-            and will never interfere with core trip-planning usability.
+            TripNest is free to explore and plan with. Some outbound booking links (for example
+            Booking.com, Agoda, MakeMyTrip, Airbnb, redBus, or flight search partners) may include
+            affiliate tracking identifiers — meaning TripNest may earn a small referral commission
+            at <strong>zero extra cost to you</strong> if you complete a booking. Official Indian
+            Railways (IRCTC) links remain direct and non-affiliate. Partner relationships never
+            change our indicative estimates or editorial rankings.
           </p>
         </section>
 
@@ -61,7 +63,7 @@ export default function PrivacyPage() {
             href="/destinations"
             className="text-sm font-semibold text-forest underline hover:text-forest-light"
           >
-            ← Back to exploring Eastern India
+            ← Back to exploring East &amp; North India
           </Link>
         </div>
       </div>

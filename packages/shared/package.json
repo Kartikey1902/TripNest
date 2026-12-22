@@ -16,6 +16,7 @@
     "./guides": "./src/data/guides.ts",
     "./media": "./src/data/media.ts",
     "./weather": "./src/weather.ts",
+    "./affiliates": "./src/affiliates.ts",
     "./partners": "./src/partners.ts",
     "./circuit": "./src/circuit.ts",
     "./transport": "./src/transport.ts"

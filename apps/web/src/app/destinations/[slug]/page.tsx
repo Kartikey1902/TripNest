@@ -46,6 +46,7 @@ import { MapEmbed } from '@/components/MapEmbed';
 import { DestinationCard } from '@/components/DestinationCard';
 import { PackingChecklist } from '@/components/PackingChecklist';
 import { WeatherWidget } from '@/components/WeatherWidget';
+import { WEB_AFFILIATE_CONFIG } from '@/lib/affiliates';
 
 export default function DestinationDetailPage({
   params,
@@ -84,7 +85,7 @@ export default function DestinationDetailPage({
   const stayLinks = getStayPartnerLinks(
     destination.name,
     destination.stateName,
-    process.env.NEXT_PUBLIC_BOOKING_AID
+    WEB_AFFILIATE_CONFIG
   );
 
   const navLinks = [
@@ -450,7 +451,7 @@ export default function DestinationDetailPage({
                       key={link.id}
                       href={link.url}
                       target="_blank"
-                      rel="noopener noreferrer"
+                      rel="noopener noreferrer sponsored"
                       className="inline-flex items-center gap-1 rounded-xl border border-line bg-white px-3 py-1.5 text-xs font-semibold text-forest transition hover:border-forest hover:bg-forest hover:text-white"
                     >
                       {link.label}

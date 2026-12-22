@@ -14,9 +14,11 @@ import {
 import {
   estimateTransportOptions,
   getGoogleMapsRouteUrl,
+  getTransportCheckLink,
   getTravelRouteSteps,
 } from './transport.ts';
 import { decodeWmoWeather, getOpenMeteoUrl, parseOpenMeteoResponse } from './weather.ts';
+import { wrapWithCuelinks } from './affiliates.ts';
 import { getStayPartnerLinks } from './partners.ts';
 import { generateCircuitPlan } from './circuit.ts';
 import {
@@ -201,9 +203,22 @@ test('weather parser, partner links, and multi-stop circuit planner work accurat
   assert.equal(forecast.currentTemp, 14);
   assert.equal(forecast.days.length, 2);
 
-  const stays = getStayPartnerLinks('Darjeeling', 'West Bengal', '12345');
-  assert.equal(stays.length, 3);
-  assert.ok(stays[0].url.includes('aid=12345'));
+  const stays = getStayPartnerLinks('Darjeeling', 'West Bengal', {
+    bookingAid: '12345',
+    agodaCid: '99887',
+    cuelinksPubId: '55555',
+  });
+  assert.equal(stays.length, 4);
+  assert.ok(stays.find((s) => s.id === 'booking')?.url.includes('aid=12345'));
+  assert.ok(stays.find((s) => s.id === 'agoda')?.url.includes('cid=99887'));
+  assert.ok(stays.find((s) => s.id === 'makemytrip')?.url.includes('linksredirect.com/?pub_id=55555'));
+  assert.equal(wrapWithCuelinks('https://www.redbus.in/', ''), 'https://www.redbus.in/');
+
+  const busLink = getTransportCheckLink('bus', 'Kolkata', 'Digha', { cuelinksPubId: '55555' });
+  assert.ok(busLink.url.includes('linksredirect.com/?pub_id=55555'));
+  const trainLink = getTransportCheckLink('train', 'Kolkata', 'Digha', { cuelinksPubId: '55555' });
+  assert.equal(trainLink.isAffiliate, false);
+  assert.ok(trainLink.url.includes('irctc.co.in'));
 
   const haridwar = SEED_DESTINATIONS.find((d) => d.slug === 'haridwar');
   const rishikesh = SEED_DESTINATIONS.find((d) => d.slug === 'rishikesh');

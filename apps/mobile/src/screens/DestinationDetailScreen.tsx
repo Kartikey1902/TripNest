@@ -27,6 +27,7 @@ import {
 import { useMobileApp } from '../context/MobileAppContext';
 import { resolveDestinationImage } from '../lib/images';
 import { WeatherCard } from '../components/WeatherCard';
+import { MOBILE_AFFILIATE_CONFIG } from '../lib/affiliates';
 
 interface Props {
   destination: Destination;
@@ -41,7 +42,11 @@ export function DestinationDetailScreen({ destination, onBack, onPlanTrip }: Pro
   const seasonal = getSeasonalStatus(destination, currentMonth);
   const foods = DESTINATION_FOODS[destination.slug] ?? [];
   const fullGuide = getDestinationFullGuide(destination.slug);
-  const stayLinks = getStayPartnerLinks(destination.name, destination.stateName);
+  const stayLinks = getStayPartnerLinks(
+    destination.name,
+    destination.stateName,
+    MOBILE_AFFILIATE_CONFIG
+  );
   const packing = getPackingChecklist(destination);
   const [packed, setPacked] = useState<Record<string, boolean>>({});
   const [openFaq, setOpenFaq] = useState<Record<string, boolean>>({});

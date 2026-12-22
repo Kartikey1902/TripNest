@@ -8,6 +8,7 @@ export * from './data/guides';
 export * from './data/media';
 export * from './transport';
 export * from './weather';
+export * from './affiliates';
 export * from './partners';
 export * from './circuit';
 export * from './planner';

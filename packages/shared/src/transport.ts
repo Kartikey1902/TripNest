@@ -1,4 +1,11 @@
 import type { Destination, TravelStyle } from './types';
+import type { AffiliateConfig } from './affiliates';
+
+function wrapCuelinks(targetUrl: string, pubId?: string): string {
+  const cleanId = pubId?.trim();
+  if (!cleanId) return targetUrl;
+  return `https://linksredirect.com/?pub_id=${encodeURIComponent(cleanId)}&source=linkkit&url=${encodeURIComponent(targetUrl)}`;
+}
 
 export type TransportMode = 'flight' | 'train' | 'bus';
 
@@ -333,24 +340,38 @@ export function getIrctcSearchUrl(): string {
 export function getTransportCheckLink(
   mode: TransportMode,
   origin: string,
-  destinationName: string
-): { label: string; url: string } {
+  destinationName: string,
+  affiliateConfig?: AffiliateConfig
+): { label: string; url: string; isAffiliate?: boolean } {
+  const clId = affiliateConfig?.cuelinksPubId?.trim();
   if (mode === 'flight') {
     const query = encodeURIComponent(`flights from ${origin} to ${destinationName}`);
+    const directUrl = `https://www.google.com/travel/flights?q=${query}`;
     return {
       label: 'Check Flights',
-      url: `https://www.google.com/travel/flights?q=${query}`,
+      url: clId
+        ? wrapCuelinks(
+            `https://www.makemytrip.com/flights/?origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destinationName)}`,
+            clId
+          )
+        : directUrl,
+      isAffiliate: Boolean(clId),
     };
   }
   if (mode === 'bus') {
+    const directRedbus = affiliateConfig?.redbusAffiliateUrl?.trim() || 'https://www.redbus.in/';
+    const useCl = Boolean(!affiliateConfig?.redbusAffiliateUrl?.trim() && clId);
     return {
       label: 'Check Buses (redBus)',
-      url: 'https://www.redbus.in/',
+      url: useCl ? wrapCuelinks(directRedbus, clId) : directRedbus,
+      isAffiliate: Boolean(affiliateConfig?.redbusAffiliateUrl?.trim() || useCl),
     };
   }
+  // Keep IRCTC direct & official for user trust
   return {
     label: 'Check IRCTC Trains',
     url: getIrctcSearchUrl(),
+    isAffiliate: false,
   };
 }
 

@@ -52,6 +52,7 @@ import {
 import { useApp } from '@/components/AppProvider';
 import { CircuitPlannerPanel } from '@/components/CircuitPlannerPanel';
 import { PackingChecklist } from '@/components/PackingChecklist';
+import { WEB_AFFILIATE_CONFIG } from '@/lib/affiliates';
 
 function PlannerContent() {
   const searchParams = useSearchParams();
@@ -843,13 +844,14 @@ function PlannerContent() {
                         const checkLink = getTransportCheckLink(
                           activeTransportMode,
                           transportComparison.originLabel,
-                          transportComparison.destinationName
+                          transportComparison.destinationName,
+                          WEB_AFFILIATE_CONFIG
                         );
                         return (
                           <a
                             href={checkLink.url}
                             target="_blank"
-                            rel="noopener noreferrer"
+                            rel={checkLink.isAffiliate ? 'noopener noreferrer sponsored' : 'noopener noreferrer'}
                             className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 font-semibold text-forest hover:bg-sage"
                           >
                             {checkLink.label}

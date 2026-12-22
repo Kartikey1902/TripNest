@@ -34,6 +34,7 @@ import {
   type TripPace,
 } from '@tripnest/shared';
 import { useMobileApp } from '../context/MobileAppContext';
+import { MOBILE_AFFILIATE_CONFIG } from '../lib/affiliates';
 
 interface Props {
   initialDestinationSlug?: string;
@@ -460,7 +461,8 @@ export function PlannerScreen({ initialDestinationSlug, onGoToAuth }: Props) {
                   const checkLink = getTransportCheckLink(
                     activeMode,
                     transport.originLabel,
-                    transport.destinationName
+                    transport.destinationName,
+                    MOBILE_AFFILIATE_CONFIG
                   );
                   return (
                     <Pressable
