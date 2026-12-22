@@ -131,7 +131,7 @@ export default function AuthPage() {
           if (error) throw error;
           setMode('signin');
           setStatusMsg(
-            'Account created! Open the confirmation email and tap Confirm. If you confirm on your phone, just stay on this laptop tab and click Sign In right after — your account will already be verified.'
+            'Account created! Open the confirmation email and tap Confirm. If you confirm on your phone, just return to this laptop tab and click Sign In right after — your account will already be verified.'
           );
         } else {
           const { error } = await client.auth.signInWithPassword({
@@ -210,7 +210,7 @@ export default function AuthPage() {
               <div className="my-6 lg:my-0">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-3 py-1 text-[11px] font-semibold text-amber backdrop-blur-md">
                   <Sparkles className="h-3 w-3" />
-                  Eastern India Travel Companion
+                  East &amp; North India Travel Companion
                 </span>
                 <h2 className="font-display mt-4 text-3xl font-bold leading-tight text-white sm:text-4xl">
                   Save itineraries, track budgets &amp; explore beyond the map.
@@ -222,10 +222,10 @@ export default function AuthPage() {
 
                 <div className="mt-5 flex flex-wrap gap-2 text-[11px] font-semibold">
                   <span className="rounded-full border border-white/20 bg-white/10 px-3 py-1 backdrop-blur-sm">
-                    5 States Covered
+                    7 States Covered
                   </span>
                   <span className="rounded-full border border-white/20 bg-white/10 px-3 py-1 backdrop-blur-sm">
-                    22 Curated Guides
+                    32 Curated Guides
                   </span>
                   <span className="rounded-full border border-white/20 bg-white/10 px-3 py-1 backdrop-blur-sm">
                     RLS Protected Data
