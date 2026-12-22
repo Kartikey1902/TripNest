@@ -8,6 +8,7 @@
     "apps/web"
   ],
   "scripts": {
+    "build": "npm run build --workspace=@tripnest/web",
     "web:dev": "npm run dev --workspace=@tripnest/web",
     "web:build": "npm run build --workspace=@tripnest/web",
     "web:start": "npm run start --workspace=@tripnest/web",
