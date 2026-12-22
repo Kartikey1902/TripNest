@@ -1,0 +1,23 @@
+{
+  "name": "tripnest",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TripNest — AI-powered travel discovery and trip-planning platform for India (Eastern India launch).",
+  "workspaces": [
+    "packages/*",
+    "apps/web"
+  ],
+  "scripts": {
+    "web:dev": "npm run dev --workspace=@tripnest/web",
+    "web:build": "npm run build --workspace=@tripnest/web",
+    "web:start": "npm run start --workspace=@tripnest/web",
+    "mobile:install": "npm --prefix apps/mobile install",
+    "mobile:start": "npm --prefix apps/mobile run start",
+    "mobile:android": "npm --prefix apps/mobile run android",
+    "typecheck": "npm run typecheck --workspace=@tripnest/shared && npm run typecheck --workspace=@tripnest/web && npm --prefix apps/mobile run typecheck",
+    "test:shared": "npm run test --workspace=@tripnest/shared"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

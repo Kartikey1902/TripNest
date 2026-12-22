@@ -1,0 +1,30 @@
+{
+  "name": "@tripnest/shared",
+  "version": "0.1.0",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./types": "./src/types.ts",
+    "./theme": "./src/theme.ts",
+    "./planner": "./src/planner.ts",
+    "./seed": "./src/data/seed.ts",
+    "./filters": "./src/data/filters.ts",
+    "./discovery": "./src/data/discovery.ts",
+    "./community": "./src/data/community.ts",
+    "./guides": "./src/data/guides.ts",
+    "./media": "./src/data/media.ts",
+    "./weather": "./src/weather.ts",
+    "./partners": "./src/partners.ts",
+    "./circuit": "./src/circuit.ts",
+    "./transport": "./src/transport.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test src/planner.test.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}
