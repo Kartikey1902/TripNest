@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { Analytics } from '@vercel/analytics/next';
 import './globals.css';
 import { AppProvider } from '@/components/AppProvider';
 import { ThemeProvider } from '@/components/ThemeProvider';
@@ -50,6 +51,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Footer />
           </AppProvider>
         </ThemeProvider>
+        <Analytics />
       </body>
     </html>
   );
