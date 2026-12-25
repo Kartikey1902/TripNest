@@ -1,7 +1,14 @@
 'use client';
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { SEED_DESTINATIONS, type Destination, type SavedTrip, type UserProfile } from '@tripnest/shared';
+import {
+  SEED_DESTINATIONS,
+  type AdminMutationResult,
+  type Destination,
+  type DestinationImage,
+  type SavedTrip,
+  type UserProfile,
+} from '@tripnest/shared';
 import {
   deleteRemoteTrip,
   fetchDestinations,
@@ -28,8 +35,24 @@ interface AppContextValue {
   saveTrip: (trip: SavedTrip) => Promise<SavedTrip>;
   removeTrip: (tripId: string) => Promise<void>;
   updateTrip: (trip: SavedTrip) => void;
-  upsertDestination: (dest: Destination) => Promise<void>;
-  toggleDestinationStatus: (destId: string) => Promise<void>;
+  upsertDestination: (
+    dest: Destination,
+    mode?: 'create' | 'update',
+    auditAction?: string
+  ) => Promise<AdminMutationResult<Destination>>;
+  deleteDestination: (destId: string) => Promise<AdminMutationResult>;
+  toggleDestinationStatus: (destId: string) => Promise<AdminMutationResult>;
+  fetchDestinationImages: (destId: string) => Promise<AdminMutationResult<DestinationImage[]>>;
+  addDestinationImage: (
+    image: Omit<DestinationImage, 'id'>
+  ) => Promise<AdminMutationResult<DestinationImage>>;
+  deleteDestinationImage: (imageId: string, destinationId: string) => Promise<AdminMutationResult>;
+  logAdminAudit: (
+    action: string,
+    entityType: string,
+    entityId: string | null,
+    details?: Record<string, unknown>
+  ) => Promise<AdminMutationResult>;
   signInDemo: (profile: UserProfile) => void;
   signOutUser: () => Promise<void>;
   refreshData: () => Promise<void>;
@@ -71,13 +94,22 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             .eq('user_id', session.user.id)
             .maybeSingle();
 
-          let isAdminUser = Boolean(roleRow);
-          if (roleError) {
-            console.warn('admin_roles lookup failed, falling back to is_admin RPC:', roleError.message);
-            const { data: rpcAdmin } = await client.rpc('is_admin', {
+          let detectedRole: UserProfile['adminRole'] = null;
+          if (roleRow?.role === 'admin' || roleRow?.role === 'editor') {
+            detectedRole = roleRow.role;
+          } else if (roleError) {
+            console.warn('admin_roles lookup failed, falling back to RPC:', roleError.message);
+            const { data: rpcSuper } = await client.rpc('is_super_admin', {
               check_uid: session.user.id,
             });
-            isAdminUser = Boolean(rpcAdmin);
+            if (rpcSuper) {
+              detectedRole = 'admin';
+            } else {
+              const { data: rpcAdmin } = await client.rpc('is_admin', {
+                check_uid: session.user.id,
+              });
+              detectedRole = rpcAdmin ? 'editor' : null;
+            }
           }
 
           setUser({
@@ -87,7 +119,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             preferredTravelStyle: (profileRow?.preferred_travel_style as UserProfile['preferredTravelStyle']) ?? 'balanced',
             preferredBudgetTier: (profileRow?.preferred_budget_tier as UserProfile['preferredBudgetTier']) ?? 'moderate',
             homeCity: String(profileRow?.home_city ?? 'Kolkata'),
-            isAdmin: isAdminUser,
+            isAdmin: Boolean(detectedRole),
+            adminRole: detectedRole,
           });
 
           const { data: favRows } = await client
@@ -195,60 +228,327 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [user]
   );
 
+  const logAdminAudit = useCallback(
+    async (
+      action: string,
+      entityType: string,
+      entityId: string | null,
+      details: Record<string, unknown> = {}
+    ): Promise<AdminMutationResult> => {
+      const client = getSupabaseClient();
+      if (!client || !isSupabaseConfigured) return { ok: true };
+      if (!user?.isAdmin) {
+        return { ok: false, error: 'Admin or editor role required to write audit logs.' };
+      }
+      const { error } = await client.from('admin_audit_logs').insert({
+        admin_user_id: user.id,
+        action,
+        entity_type: entityType,
+        entity_id: entityId,
+        details,
+      });
+      if (error) {
+        console.warn('Audit log write failed:', error.message);
+        return { ok: false, error: error.message };
+      }
+      return { ok: true };
+    },
+    [user]
+  );
+
   const upsertDestination = useCallback(
-    async (dest: Destination) => {
+    async (
+      dest: Destination,
+      mode: 'create' | 'update' = 'update',
+      auditAction?: string
+    ): Promise<AdminMutationResult<Destination>> => {
+      const client = getSupabaseClient();
+      if (client && isSupabaseConfigured) {
+        if (!user?.isAdmin) {
+          return { ok: false, error: 'Admin or editor role required to modify destinations.' };
+        }
+
+        // Resolve real UUIDs for state_id and category_id (seed IDs like 'state-wb' are not UUIDs)
+        let resolvedStateId = dest.stateId;
+        if (!/^[0-9a-f-]{36}$/i.test(resolvedStateId)) {
+          const { data: stateRow, error: stateErr } = await client
+            .from('states')
+            .select('id')
+            .eq('state_code', dest.stateCode)
+            .maybeSingle();
+          if (stateErr || !stateRow?.id) {
+            return {
+              ok: false,
+              error: stateErr?.message ?? `Could not resolve state UUID for ${dest.stateCode}.`,
+            };
+          }
+          resolvedStateId = String(stateRow.id);
+        }
+
+        let resolvedCategoryId: string | null = dest.categoryId || null;
+        if (resolvedCategoryId && !/^[0-9a-f-]{36}$/i.test(resolvedCategoryId)) {
+          const { data: catRow, error: catErr } = await client
+            .from('categories')
+            .select('id')
+            .eq('slug', dest.categorySlug)
+            .maybeSingle();
+          if (catErr) {
+            return { ok: false, error: catErr.message };
+          }
+          resolvedCategoryId = catRow?.id ? String(catRow.id) : null;
+        }
+
+        const payload = {
+          state_id: resolvedStateId,
+          category_id: resolvedCategoryId,
+          name: dest.name,
+          slug: dest.slug,
+          tagline: dest.tagline,
+          description: dest.description,
+          best_time: dest.bestTime,
+          best_months: dest.bestMonths,
+          budget_min: dest.budgetMin,
+          budget_max: dest.budgetMax,
+          recommended_days_min: dest.recommendedDaysMin,
+          recommended_days_max: dest.recommendedDaysMax,
+          latitude: dest.latitude,
+          longitude: dest.longitude,
+          cover_image: dest.coverImage,
+          cover_image_source: dest.coverImageSource,
+          travel_tips: dest.travelTips,
+          permits_info: dest.permitsInfo ?? null,
+          official_source_url: dest.officialSourceUrl ?? null,
+          last_checked_at: dest.lastCheckedAt,
+          travel_styles: dest.travelStyles,
+          nearest_hub: dest.nearestHub,
+          is_featured: dest.isFeatured,
+          is_hidden_gem: dest.isHiddenGem,
+          published_status: dest.publishedStatus,
+        };
+
+        const { data: savedRow, error } = await client
+          .from('destinations')
+          .upsert(payload, { onConflict: 'slug' })
+          .select('id, slug')
+          .single();
+
+        if (error || !savedRow) {
+          return { ok: false, error: error?.message ?? 'Failed to save destination in Supabase.' };
+        }
+
+        const persisted: Destination = {
+          ...dest,
+          id: String(savedRow.id),
+          stateId: resolvedStateId,
+          categoryId: resolvedCategoryId ?? '',
+        };
+
+        setDestinations((prev) => {
+          const exists = prev.some((d) => d.id === persisted.id || d.slug === persisted.slug);
+          const next = exists
+            ? prev.map((d) => (d.id === persisted.id || d.slug === persisted.slug ? persisted : d))
+            : [persisted, ...prev];
+          saveLocalDestinations(next);
+          return next;
+        });
+
+        await logAdminAudit(
+          auditAction ?? (mode === 'create' ? 'destination.create' : 'destination.update'),
+          'destination',
+          persisted.id,
+          { slug: persisted.slug, name: persisted.name, published_status: persisted.publishedStatus }
+        );
+
+        return { ok: true, data: persisted };
+      }
+
+      // Demo mode fallback
       setDestinations((prev) => {
         const exists = prev.some((d) => d.id === dest.id);
         const next = exists ? prev.map((d) => (d.id === dest.id ? dest : d)) : [dest, ...prev];
         saveLocalDestinations(next);
         return next;
       });
-
-      const client = getSupabaseClient();
-      if (client && user?.isAdmin && isSupabaseConfigured) {
-        await client.from('destinations').upsert(
-          {
-            state_id: dest.stateId,
-            category_id: dest.categoryId,
-            name: dest.name,
-            slug: dest.slug,
-            tagline: dest.tagline,
-            description: dest.description,
-            best_time: dest.bestTime,
-            budget_min: dest.budgetMin,
-            budget_max: dest.budgetMax,
-            recommended_days_min: dest.recommendedDaysMin,
-            recommended_days_max: dest.recommendedDaysMax,
-            latitude: dest.latitude,
-            longitude: dest.longitude,
-            cover_image: dest.coverImage,
-            cover_image_source: dest.coverImageSource,
-            travel_tips: dest.travelTips,
-            permits_info: dest.permitsInfo ?? null,
-            official_source_url: dest.officialSourceUrl ?? null,
-            last_checked_at: dest.lastCheckedAt,
-            travel_styles: dest.travelStyles,
-            nearest_hub: dest.nearestHub,
-            is_featured: dest.isFeatured,
-            is_hidden_gem: dest.isHiddenGem,
-            published_status: dest.publishedStatus,
-          },
-          { onConflict: 'slug' }
-        );
-      }
+      return { ok: true, data: dest };
     },
-    [user]
+    [user, logAdminAudit]
+  );
+
+  const deleteDestination = useCallback(
+    async (destId: string): Promise<AdminMutationResult> => {
+      const target = destinations.find((d) => d.id === destId);
+      const client = getSupabaseClient();
+      if (client && isSupabaseConfigured) {
+        if (!user?.isAdmin) {
+          return { ok: false, error: 'Admin or editor role required to delete destinations.' };
+        }
+        const { data: deletedRows, error } = await client
+          .from('destinations')
+          .delete()
+          .eq('id', destId)
+          .select('id');
+        if (error) {
+          if (error.code === '23503') {
+            return {
+              ok: false,
+              error:
+                'Cannot delete because saved user trips reference this destination. Set its status to "archived" or "draft" instead.',
+            };
+          }
+          return { ok: false, error: error.message };
+        }
+        if (!deletedRows || deletedRows.length === 0) {
+          return {
+            ok: false,
+            error: 'Destination was not deleted (permission denied or record not found).',
+          };
+        }
+        await logAdminAudit('destination.delete', 'destination', destId, {
+          slug: target?.slug,
+          name: target?.name,
+        });
+      }
+
+      setDestinations((prev) => {
+        const next = prev.filter((d) => d.id !== destId);
+        saveLocalDestinations(next);
+        return next;
+      });
+      return { ok: true };
+    },
+    [destinations, user, logAdminAudit]
   );
 
   const toggleDestinationStatus = useCallback(
-    async (destId: string) => {
+    async (destId: string): Promise<AdminMutationResult> => {
       const target = destinations.find((d) => d.id === destId);
-      if (!target) return;
+      if (!target) return { ok: false, error: 'Destination not found.' };
       const nextStatus: Destination['publishedStatus'] =
         target.publishedStatus === 'published' ? 'draft' : 'published';
-      await upsertDestination({ ...target, publishedStatus: nextStatus });
+      const action = nextStatus === 'published' ? 'destination.publish' : 'destination.unpublish';
+      const result = await upsertDestination({ ...target, publishedStatus: nextStatus }, 'update', action);
+      return result.ok ? { ok: true } : { ok: false, error: result.error };
     },
     [destinations, upsertDestination]
+  );
+
+  const fetchDestinationImages = useCallback(
+    async (destId: string): Promise<AdminMutationResult<DestinationImage[]>> => {
+      const client = getSupabaseClient();
+      if (!client || !isSupabaseConfigured) {
+        const dest = destinations.find((d) => d.id === destId);
+        return {
+          ok: true,
+          data: dest
+            ? [
+                {
+                  id: `demo-img-${dest.id}`,
+                  destinationId: dest.id,
+                  imageUrl: dest.coverImage,
+                  caption: `${dest.name} cover image`,
+                  displayOrder: 0,
+                  sourceName: dest.coverImageSource,
+                  usageRights: 'Demo / Original editorial',
+                },
+              ]
+            : [],
+        };
+      }
+      const { data, error } = await client
+        .from('destination_images')
+        .select('*')
+        .eq('destination_id', destId)
+        .order('display_order', { ascending: true });
+      if (error) return { ok: false, error: error.message };
+      const mapped: DestinationImage[] = (data ?? []).map((row) => ({
+        id: String(row.id),
+        destinationId: String(row.destination_id),
+        imageUrl: String(row.image_url),
+        caption: String(row.caption ?? ''),
+        displayOrder: Number(row.display_order ?? 0),
+        sourceName: String(row.source_name ?? ''),
+        usageRights: String(row.usage_rights ?? ''),
+      }));
+      return { ok: true, data: mapped };
+    },
+    [destinations]
+  );
+
+  const addDestinationImage = useCallback(
+    async (
+      image: Omit<DestinationImage, 'id'>
+    ): Promise<AdminMutationResult<DestinationImage>> => {
+      const client = getSupabaseClient();
+      if (!client || !isSupabaseConfigured) {
+        return {
+          ok: true,
+          data: { ...image, id: `demo-img-${Date.now()}` },
+        };
+      }
+      if (!user?.isAdmin) {
+        return { ok: false, error: 'Admin or editor role required to manage images.' };
+      }
+      const { data, error } = await client
+        .from('destination_images')
+        .insert({
+          destination_id: image.destinationId,
+          image_url: image.imageUrl,
+          caption: image.caption,
+          display_order: image.displayOrder,
+          source_name: image.sourceName,
+          usage_rights: image.usageRights,
+        })
+        .select('*')
+        .single();
+      if (error || !data) {
+        return { ok: false, error: error?.message ?? 'Could not add destination image.' };
+      }
+      await logAdminAudit('destination_image.create', 'destination_image', String(data.id), {
+        destination_id: image.destinationId,
+        image_url: image.imageUrl,
+        source_name: image.sourceName,
+      });
+      return {
+        ok: true,
+        data: {
+          id: String(data.id),
+          destinationId: String(data.destination_id),
+          imageUrl: String(data.image_url),
+          caption: String(data.caption ?? ''),
+          displayOrder: Number(data.display_order ?? 0),
+          sourceName: String(data.source_name ?? ''),
+          usageRights: String(data.usage_rights ?? ''),
+        },
+      };
+    },
+    [user, logAdminAudit]
+  );
+
+  const deleteDestinationImage = useCallback(
+    async (imageId: string, destinationId: string): Promise<AdminMutationResult> => {
+      const client = getSupabaseClient();
+      if (!client || !isSupabaseConfigured) return { ok: true };
+      if (!user?.isAdmin) {
+        return { ok: false, error: 'Admin or editor role required to delete images.' };
+      }
+      const { data: deletedRows, error } = await client
+        .from('destination_images')
+        .delete()
+        .eq('id', imageId)
+        .select('id');
+      if (error) return { ok: false, error: error.message };
+      if (!deletedRows || deletedRows.length === 0) {
+        return {
+          ok: false,
+          error: 'Image was not deleted (permission denied or record not found).',
+        };
+      }
+      await logAdminAudit('destination_image.delete', 'destination_image', imageId, {
+        destination_id: destinationId,
+      });
+      return { ok: true };
+    },
+    [user, logAdminAudit]
   );
 
   const signInDemo = useCallback((profile: UserProfile) => {
@@ -278,7 +578,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       removeTrip,
       updateTrip,
       upsertDestination,
+      deleteDestination,
       toggleDestinationStatus,
+      fetchDestinationImages,
+      addDestinationImage,
+      deleteDestinationImage,
+      logAdminAudit,
       signInDemo,
       signOutUser,
       refreshData,
@@ -295,7 +600,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       removeTrip,
       updateTrip,
       upsertDestination,
+      deleteDestination,
       toggleDestinationStatus,
+      fetchDestinationImages,
+      addDestinationImage,
+      deleteDestinationImage,
+      logAdminAudit,
       signInDemo,
       signOutUser,
       refreshData,

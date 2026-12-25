@@ -213,6 +213,23 @@ export interface UserProfile {
   preferredBudgetTier: 'budget' | 'moderate' | 'premium';
   homeCity: string;
   isAdmin?: boolean;
+  adminRole?: 'admin' | 'editor' | null;
+}
+
+export interface AdminMutationResult<T = void> {
+  ok: boolean;
+  error?: string;
+  data?: T;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  adminUserId: string | null;
+  action: string;
+  entityType: string;
+  entityId: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface FeedbackPost {
@@ -245,3 +262,4 @@ export interface TravelVlog {
   likesCount: number;
   createdAt: string;
 }
+

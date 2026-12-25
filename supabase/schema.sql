@@ -85,12 +85,35 @@ stable
 security definer
 set search_path = public
 as $$
-  select exists (
-    select 1
-    from public.admin_roles ar
-    where ar.user_id = check_uid
-      and ar.role in ('admin', 'editor')
-  );
+  select case
+    when check_uid is null then false
+    when check_uid is distinct from auth.uid() then false
+    else exists (
+      select 1
+      from public.admin_roles ar
+      where ar.user_id = check_uid
+        and ar.role in ('admin', 'editor')
+    )
+  end;
+$$;
+
+create or replace function public.is_super_admin(check_uid uuid default auth.uid())
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select case
+    when check_uid is null then false
+    when check_uid is distinct from auth.uid() then false
+    else exists (
+      select 1
+      from public.admin_roles ar
+      where ar.user_id = check_uid
+        and ar.role = 'admin'
+    )
+  end;
 $$;
 
 create table if not exists public.admin_audit_logs (
@@ -293,6 +316,36 @@ create index if not exists idx_trip_itinerary_items_trip_id on public.trip_itine
 create index if not exists idx_trip_expenses_trip_id on public.trip_expenses (trip_id);
 create index if not exists idx_admin_audit_logs_created_at on public.admin_audit_logs (created_at desc);
 
+create or replace function public.prevent_audit_log_mutation()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if tg_op = 'UPDATE'
+     and new.id = old.id
+     and new.action = old.action
+     and new.entity_type = old.entity_type
+     and new.entity_id is not distinct from old.entity_id
+     and new.details is not distinct from old.details
+     and new.created_at = old.created_at
+     and old.admin_user_id is not null
+     and new.admin_user_id is null
+  then
+    return new;
+  end if;
+
+  raise exception 'public.admin_audit_logs is append-only; % is prohibited.', tg_op;
+end;
+$$;
+
+revoke all on function public.prevent_audit_log_mutation() from public, anon, authenticated;
+
+drop trigger if exists trg_admin_audit_logs_immutable on public.admin_audit_logs;
+create trigger trg_admin_audit_logs_immutable
+  before update or delete on public.admin_audit_logs
+  for each row execute function public.prevent_audit_log_mutation();
+
 -- ============================================================================
 -- Row Level Security (RLS) Policies
 -- ============================================================================
@@ -310,32 +363,32 @@ alter table public.trips enable row level security;
 alter table public.trip_itinerary_items enable row level security;
 alter table public.trip_expenses enable row level security;
 
--- Profiles: users read/update only their own row
+-- Profiles: strict self-only access (editors cannot read other users' emails/profiles)
 create policy "profiles_select_own" on public.profiles
-  for select using (auth.uid() = id or public.is_admin());
+  for select to authenticated using (auth.uid() = id);
 
 create policy "profiles_update_own" on public.profiles
-  for update using (auth.uid() = id) with check (auth.uid() = id);
+  for update to authenticated using (auth.uid() = id) with check (auth.uid() = id);
 
--- Admin roles: users can check their own role; only admins manage (uses SECURITY DEFINER to avoid RLS recursion)
-create policy "admin_roles_select_own_or_admin" on public.admin_roles
-  for select using (auth.uid() = user_id or public.is_admin());
+-- Admin roles: users can check only their own role; ONLY role='admin' manages roles
+create policy "admin_roles_select_own_or_super_admin" on public.admin_roles
+  for select to authenticated using (auth.uid() = user_id or public.is_super_admin());
 
-create policy "admin_roles_insert_admin" on public.admin_roles
-  for insert with check (public.is_admin());
+create policy "admin_roles_insert_super_admin" on public.admin_roles
+  for insert to authenticated with check (public.is_super_admin());
 
-create policy "admin_roles_update_admin" on public.admin_roles
-  for update using (public.is_admin()) with check (public.is_admin());
+create policy "admin_roles_update_super_admin" on public.admin_roles
+  for update to authenticated using (public.is_super_admin()) with check (public.is_super_admin());
 
-create policy "admin_roles_delete_admin" on public.admin_roles
-  for delete using (public.is_admin());
+create policy "admin_roles_delete_super_admin" on public.admin_roles
+  for delete to authenticated using (public.is_super_admin());
 
--- Audit logs: admins only
-create policy "admin_audit_logs_select_admin" on public.admin_audit_logs
-  for select using (public.is_admin());
+-- Audit logs: super-admin reads; admin/editor writes strictly under own auth.uid(); append-only
+create policy "admin_audit_logs_select_super_admin" on public.admin_audit_logs
+  for select to authenticated using (public.is_super_admin());
 
-create policy "admin_audit_logs_insert_admin" on public.admin_audit_logs
-  for insert with check (public.is_admin());
+create policy "admin_audit_logs_insert_self_cms" on public.admin_audit_logs
+  for insert to authenticated with check (public.is_admin() and admin_user_id = auth.uid());
 
 -- Geography & categories: publicly readable, admin-writable
 create policy "countries_select_public" on public.countries for select using (true);
@@ -352,7 +405,7 @@ create policy "destinations_select_published_or_admin" on public.destinations
   for select using (published_status = 'published' or public.is_admin());
 
 create policy "destinations_write_admin" on public.destinations
-  for all using (public.is_admin()) with check (public.is_admin());
+  for all to authenticated using (public.is_admin()) with check (public.is_admin());
 
 -- Attractions & images: readable when parent destination is published (or admin)
 create policy "attractions_select_public" on public.attractions
@@ -364,7 +417,7 @@ create policy "attractions_select_public" on public.attractions
   );
 
 create policy "attractions_write_admin" on public.attractions
-  for all using (public.is_admin()) with check (public.is_admin());
+  for all to authenticated using (public.is_admin()) with check (public.is_admin());
 
 create policy "destination_images_select_public" on public.destination_images
   for select using (
@@ -375,7 +428,7 @@ create policy "destination_images_select_public" on public.destination_images
   );
 
 create policy "destination_images_write_admin" on public.destination_images
-  for all using (public.is_admin()) with check (public.is_admin());
+  for all to authenticated using (public.is_admin()) with check (public.is_admin());
 
 -- Favourites: strictly owner-scoped
 create policy "favourites_select_own" on public.user_favourites
@@ -478,19 +531,26 @@ grant select on public.trips to anon, authenticated;
 grant select on public.trip_itinerary_items to anon, authenticated;
 grant select on public.trip_expenses to anon, authenticated;
 
-grant select, update on public.profiles to authenticated;
+revoke all on table public.profiles from public, anon, authenticated;
+grant select, update on table public.profiles to authenticated;
 grant select, insert, delete on public.user_favourites to authenticated;
 grant insert, update, delete on public.trips to authenticated;
 grant insert, update, delete on public.trip_itinerary_items to authenticated;
 grant insert, update, delete on public.trip_expenses to authenticated;
 
-grant select, insert, update, delete on public.admin_roles to authenticated;
-grant select, insert on public.admin_audit_logs to authenticated;
+revoke all on table public.admin_roles from public, anon, authenticated;
+grant select, insert, update, delete on table public.admin_roles to authenticated;
+revoke all on table public.admin_audit_logs from public, anon, authenticated;
+grant select, insert on table public.admin_audit_logs to authenticated;
 grant insert, update, delete on public.countries to authenticated;
 grant insert, update, delete on public.states to authenticated;
 grant insert, update, delete on public.categories to authenticated;
+revoke insert, update, delete, truncate, references, trigger on table public.destinations, public.attractions, public.destination_images from public, anon;
 grant insert, update, delete on public.destinations to authenticated;
 grant insert, update, delete on public.attractions to authenticated;
 grant insert, update, delete on public.destination_images to authenticated;
 
+revoke all on function public.is_admin(uuid) from public;
 grant execute on function public.is_admin(uuid) to anon, authenticated;
+revoke all on function public.is_super_admin(uuid) from public, anon;
+grant execute on function public.is_super_admin(uuid) to authenticated;
