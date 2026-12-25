@@ -20,6 +20,12 @@ import {
 import { decodeWmoWeather, getOpenMeteoUrl, parseOpenMeteoResponse } from './weather.ts';
 import { wrapWithCuelinks } from './affiliates.ts';
 import { getStayPartnerLinks } from './partners.ts';
+import {
+  isAccommodationEligibleForPublic,
+  isValidSlug,
+  slugifyCatalogName,
+  validateAccommodationGovernance,
+} from './accommodations.ts';
 import { generateCircuitPlan } from './circuit.ts';
 import {
   decodeTripPayload,
@@ -241,4 +247,63 @@ test('weather parser, partner links, and multi-stop circuit planner work accurat
     circuit.expenses.reduce((s, e) => s + e.estimatedAmount, 0)
   );
   assert.ok(circuit.itinerary.some((i) => i.activityTitle.includes('Transfer:')));
+});
+
+test('Phase C accommodation validation enforces sample, verification, and price safeguards', () => {
+  assert.equal(slugifyCatalogName('Pine Ridge Homestay, Darjeeling!'), 'pine-ridge-homestay-darjeeling');
+  assert.equal(isValidSlug('pine-ridge-homestay'), true);
+  assert.equal(isValidSlug('Pine Ridge!'), false);
+
+  assert.ok(
+    validateAccommodationGovernance({
+      listingStatus: 'published',
+      isSampleData: true,
+      isVerified: true,
+      lastVerifiedAt: '2026-12-24',
+    })
+  );
+  assert.ok(
+    validateAccommodationGovernance({
+      listingStatus: 'published',
+      isSampleData: false,
+      isVerified: false,
+      lastVerifiedAt: null,
+    })
+  );
+  assert.ok(
+    validateAccommodationGovernance({
+      listingStatus: 'draft',
+      isSampleData: false,
+      isVerified: false,
+      indicativePriceMin: 5000,
+      indicativePriceMax: 3000,
+    })
+  );
+  assert.equal(
+    validateAccommodationGovernance({
+      listingStatus: 'published',
+      isSampleData: false,
+      isVerified: true,
+      lastVerifiedAt: '2026-12-24',
+      indicativePriceMin: 2500,
+      indicativePriceMax: 4500,
+    }),
+    null
+  );
+  assert.equal(
+    isAccommodationEligibleForPublic({
+      listingStatus: 'published',
+      isVerified: true,
+      isSampleData: false,
+    }),
+    true
+  );
+  assert.equal(
+    isAccommodationEligibleForPublic({
+      listingStatus: 'published',
+      isVerified: true,
+      isSampleData: true,
+    }),
+    false
+  );
 });

@@ -5,6 +5,8 @@ import Link from 'next/link';
 import {
   AlertCircle,
   Archive,
+  BedDouble,
+  Building2,
   CheckCircle2,
   ClipboardList,
   EyeOff,
@@ -21,11 +23,14 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { formatINR, type Destination, type PublishedStatus } from '@tripnest/shared';
+import { formatINR, type Destination, type PartnerRecord, type PublishedStatus } from '@tripnest/shared';
 import { useApp } from '@/components/AppProvider';
+import { AccommodationsTab } from '@/components/admin/AccommodationsTab';
 import { AuditLogsTab } from '@/components/admin/AuditLogsTab';
 import { DestinationFormModal } from '@/components/admin/DestinationFormModal';
 import { DestinationImagesModal } from '@/components/admin/DestinationImagesModal';
+import { PartnersTab } from '@/components/admin/PartnersTab';
+import { fetchPartners } from '@/lib/accommodationsAdmin';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
 
 interface PartnerInquiry {
@@ -58,7 +63,10 @@ export default function AdminPage() {
     logAdminAudit,
   } = useApp();
 
-  const [activeTab, setActiveTab] = useState<'destinations' | 'partners' | 'audit'>('destinations');
+  const [activeTab, setActiveTab] = useState<
+    'destinations' | 'accommodations' | 'partners_directory' | 'partners' | 'audit'
+  >('destinations');
+  const [partnerRecords, setPartnerRecords] = useState<PartnerRecord[]>([]);
   const [inquiries, setInquiries] = useState<PartnerInquiry[]>([]);
   const [inquiriesSource, setInquiriesSource] = useState<'supabase' | 'local' | 'error'>('local');
   const [inquiriesError, setInquiriesError] = useState<string | null>(null);
@@ -84,10 +92,24 @@ export default function AdminPage() {
 
   // Ensure editors never stay stuck on super-admin-only tabs
   useEffect(() => {
-    if (!isSuperAdmin && (activeTab === 'partners' || activeTab === 'audit')) {
+    if (
+      !isSuperAdmin &&
+      (activeTab === 'partners' || activeTab === 'partners_directory' || activeTab === 'audit')
+    ) {
       setActiveTab('destinations');
     }
   }, [isSuperAdmin, activeTab]);
+
+  // Preload private partners for super-admin's accommodation linking dropdown
+  useEffect(() => {
+    if (!isSuperAdmin || !isSupabaseConfigured || user?.adminRole !== 'admin') {
+      setPartnerRecords([]);
+      return;
+    }
+    void fetchPartners().then((res) => {
+      if (res.ok && res.data) setPartnerRecords(res.data);
+    });
+  }, [isSuperAdmin, user?.adminRole]);
 
   const loadLocalInquiries = useCallback((): PartnerInquiry[] => {
     if (typeof window === 'undefined') return [];
@@ -384,8 +406,35 @@ export default function AdminPage() {
           Destinations ({destinations.length})
         </button>
 
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('accommodations')}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+              activeTab === 'accommodations'
+                ? 'bg-forest text-white shadow-sm'
+                : 'border border-line bg-white text-forest hover:bg-sage'
+            }`}
+          >
+            <BedDouble className="h-3.5 w-3.5" />
+            Accommodations
+          </button>
+        )}
+
         {isSuperAdmin && (
           <>
+            <button
+              type="button"
+              onClick={() => setActiveTab('partners_directory')}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold transition ${
+                activeTab === 'partners_directory'
+                  ? 'bg-forest text-white shadow-sm'
+                  : 'border border-line bg-white text-forest hover:bg-sage'
+              }`}
+            >
+              <Building2 className="h-3.5 w-3.5" />
+              Partners ({partnerRecords.length})
+            </button>
             <button
               type="button"
               onClick={() => setActiveTab('partners')}
@@ -449,6 +498,20 @@ export default function AdminPage() {
       {/* Tab Content */}
       {activeTab === 'audit' ? (
         <AuditLogsTab isSuperAdmin={isSuperAdmin} backendMode={backendMode} />
+      ) : activeTab === 'accommodations' ? (
+        <AccommodationsTab
+          destinations={destinations}
+          partners={partnerRecords}
+          canManage={canManage}
+          isSuperAdmin={isSuperAdmin}
+          onNotify={notify}
+        />
+      ) : activeTab === 'partners_directory' ? (
+        <PartnersTab
+          isSuperAdmin={isSuperAdmin}
+          onNotify={notify}
+          onPartnersChanged={setPartnerRecords}
+        />
       ) : activeTab === 'partners' ? (
         <div className="mt-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">

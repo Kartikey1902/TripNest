@@ -10,5 +10,6 @@ export * from './transport';
 export * from './weather';
 export * from './affiliates';
 export * from './partners';
+export * from './accommodations';
 export * from './circuit';
 export * from './planner';

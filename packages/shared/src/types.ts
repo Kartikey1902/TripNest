@@ -263,3 +263,94 @@ export interface TravelVlog {
   createdAt: string;
 }
 
+// ============================================================================
+// Phase C: Partners & Accommodations (no affiliate commissions/payments yet)
+// ============================================================================
+
+export type PartnerType =
+  | 'ota'
+  | 'direct_hotel'
+  | 'direct_homestay'
+  | 'resort'
+  | 'tour_operator'
+  | 'activity_provider'
+  | 'local_business';
+
+export type PartnerStatus = 'draft' | 'active' | 'paused' | 'archived';
+
+export interface PartnerRecord {
+  id: string;
+  name: string;
+  slug: string;
+  partnerType: PartnerType;
+  websiteUrl?: string;
+  contactName?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  status: PartnerStatus;
+  notes?: string;
+  isSampleData: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AccommodationCategory =
+  | 'hotel'
+  | 'homestay'
+  | 'resort'
+  | 'guesthouse'
+  | 'hostel'
+  | 'boutique_stay'
+  | 'eco_lodge'
+  | 'camp';
+
+export type AccommodationStatus = 'draft' | 'published' | 'paused' | 'archived';
+
+export type AccommodationPriceRange = 'budget' | 'mid_range' | 'boutique' | 'luxury';
+
+export interface Accommodation {
+  id: string;
+  destinationId: string;
+  partnerId?: string | null;
+  name: string;
+  slug: string;
+  category: AccommodationCategory;
+  addressLine?: string;
+  locality?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  description: string;
+  amenities: string[];
+  priceRangeLabel?: AccommodationPriceRange | null;
+  indicativePriceMin?: number | null;
+  indicativePriceMax?: number | null;
+  currency: string;
+  bookingProvider?: string;
+  externalWebsiteUrl?: string;
+  bookingUrl?: string;
+  contactPhone?: string;
+  contactEmail?: string;
+  contactAuthorized: boolean;
+  coverImageUrl?: string;
+  coverImageSource?: string;
+  listingStatus: AccommodationStatus;
+  isFeatured: boolean;
+  isSponsored: boolean;
+  isVerified: boolean;
+  isSampleData: boolean;
+  lastVerifiedAt?: string | null;
+  verifiedSource?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccommodationImage {
+  id: string;
+  accommodationId: string;
+  imageUrl: string;
+  caption: string;
+  sourceName: string;
+  usageRights: string;
+  displayOrder: number;
+  createdAt: string;
+}
