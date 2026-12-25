@@ -6,6 +6,7 @@ import {
   ACCOMMODATION_CATEGORIES,
   ACCOMMODATION_PRICE_RANGES,
   ACCOMMODATION_STATUSES,
+  getCoordinatePairWarning,
   isValidHttpUrl,
   isValidImagePathOrUrl,
   isValidSlug,
@@ -189,19 +190,12 @@ export function AccommodationFormModal({
       return;
     }
 
-    const parsedMin = priceMin.trim() === '' ? null : Math.round(Number(priceMin));
-    const parsedMax = priceMax.trim() === '' ? null : Math.round(Number(priceMax));
+    const rawMin = priceMin.trim() === '' ? null : Number(priceMin);
+    const rawMax = priceMax.trim() === '' ? null : Number(priceMax);
+    const parsedMin = rawMin === null ? null : Number.isFinite(rawMin) ? Math.round(rawMin) : rawMin;
+    const parsedMax = rawMax === null ? null : Number.isFinite(rawMax) ? Math.round(rawMax) : rawMax;
     const parsedLat = latitude.trim() === '' ? null : Number(latitude);
     const parsedLng = longitude.trim() === '' ? null : Number(longitude);
-
-    if (parsedLat !== null && (Number.isNaN(parsedLat) || parsedLat < -90 || parsedLat > 90)) {
-      setErrorMsg('Latitude must be between -90 and 90.');
-      return;
-    }
-    if (parsedLng !== null && (Number.isNaN(parsedLng) || parsedLng < -180 || parsedLng > 180)) {
-      setErrorMsg('Longitude must be between -180 and 180.');
-      return;
-    }
 
     const govErr = validateAccommodationGovernance({
       listingStatus: isSuperAdmin ? listingStatus : 'draft',
@@ -210,6 +204,8 @@ export function AccommodationFormModal({
       lastVerifiedAt: isSuperAdmin ? lastVerifiedAt || null : null,
       indicativePriceMin: parsedMin,
       indicativePriceMax: parsedMax,
+      latitude: parsedLat,
+      longitude: parsedLng,
     });
     if (govErr) {
       setErrorMsg(govErr);
@@ -507,6 +503,19 @@ export function AccommodationFormModal({
               />
             </div>
           </div>
+
+          {(() => {
+            const coordWarning = getCoordinatePairWarning(
+              latitude.trim() === '' ? null : Number(latitude),
+              longitude.trim() === '' ? null : Number(longitude)
+            );
+            return coordWarning ? (
+              <div className="flex items-start gap-2 rounded-xl border border-amber/50 bg-amber-soft px-3.5 py-2 font-semibold text-forest-dark">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber" />
+                <span>{coordWarning}</span>
+              </div>
+            ) : null;
+          })()}
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>

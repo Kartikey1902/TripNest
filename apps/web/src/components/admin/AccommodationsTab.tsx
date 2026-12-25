@@ -377,6 +377,8 @@ export function AccommodationsTab({
         onClose={() => setImagesTarget(null)}
         onCoverUpdated={(updated) => {
           setItems((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
+          setImagesTarget((prev) => (prev && prev.id === updated.id ? updated : prev));
+          setEditing((prev) => (prev && prev.id === updated.id ? updated : prev));
         }}
         onNotify={onNotify}
       />

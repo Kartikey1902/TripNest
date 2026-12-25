@@ -240,7 +240,9 @@ async function verifyIdentityAndRole(label, token, expectAdmin, expectSuper) {
     `/rest/v1/admin_roles?select=role&user_id=eq.${encodeURIComponent(userId)}`,
     token
   );
-  const roles = isOkArray(roleRows) ? roleRows.map((r) => r.role).sort() : null;
+  const roles = isOkArray(roleRows)
+  ? roleRows.json.map((r) => r.role).sort()
+  : null;
   const expectedRoles = expectSuper ? ['admin'] : expectAdmin ? ['editor'] : [];
   const rolesOk =
     Array.isArray(roles) &&

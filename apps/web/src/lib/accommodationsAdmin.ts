@@ -1,13 +1,16 @@
-import type {
-  Accommodation,
-  AccommodationCategory,
-  AccommodationImage,
-  AccommodationPriceRange,
-  AccommodationStatus,
-  AdminMutationResult,
-  PartnerRecord,
-  PartnerStatus,
-  PartnerType,
+import {
+  isValidImagePathOrUrl,
+  validateAccommodationImageMetadata,
+  validateDisplayOrder,
+  type Accommodation,
+  type AccommodationCategory,
+  type AccommodationImage,
+  type AccommodationPriceRange,
+  type AccommodationStatus,
+  type AdminMutationResult,
+  type PartnerRecord,
+  type PartnerStatus,
+  type PartnerType,
 } from '@tripnest/shared';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
 
@@ -316,7 +319,9 @@ export async function fetchAccommodationImages(
     .from('accommodation_images')
     .select('*')
     .eq('accommodation_id', accommodationId)
-    .order('display_order', { ascending: true });
+    .order('display_order', { ascending: true })
+    .order('created_at', { ascending: true })
+    .order('id', { ascending: true });
   if (error) return { ok: false, error: error.message };
   return {
     ok: true,
@@ -332,17 +337,28 @@ export async function addAccommodationImage(input: {
   usageRights: string;
   displayOrder: number;
 }): Promise<AdminMutationResult<AccommodationImage>> {
+  const trimmedUrl = input.imageUrl.trim();
+  if (!isValidImagePathOrUrl(trimmedUrl)) {
+    return { ok: false, error: 'Image URL must be a valid root-relative path or http(s) URL.' };
+  }
+  const metaErr = validateAccommodationImageMetadata({
+    sourceName: input.sourceName,
+    usageRights: input.usageRights,
+    displayOrder: input.displayOrder,
+  });
+  if (metaErr) return { ok: false, error: metaErr };
+
   const { client, error: cfgErr } = getClientOrError();
   if (!client) return { ok: false, error: cfgErr ?? undefined };
   const { data, error } = await client
     .from('accommodation_images')
     .insert({
       accommodation_id: input.accommodationId,
-      image_url: input.imageUrl.trim(),
+      image_url: trimmedUrl,
       caption: input.caption.trim() || null,
       source_name: input.sourceName.trim(),
       usage_rights: input.usageRights.trim(),
-      display_order: Math.max(0, Math.round(input.displayOrder)),
+      display_order: input.displayOrder,
     })
     .select('*')
     .single();
@@ -350,6 +366,112 @@ export async function addAccommodationImage(input: {
     return { ok: false, error: error?.message ?? 'Could not add accommodation image.' };
   }
   return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+}
+
+export async function updateAccommodationImage(input: {
+  id: string;
+  caption: string;
+  sourceName: string;
+  usageRights: string;
+  displayOrder: number;
+}): Promise<AdminMutationResult<AccommodationImage>> {
+  if (!input.id.trim()) {
+    return { ok: false, error: 'Image ID is required.' };
+  }
+  const metaErr = validateAccommodationImageMetadata({
+    sourceName: input.sourceName,
+    usageRights: input.usageRights,
+    displayOrder: input.displayOrder,
+  });
+  if (metaErr) return { ok: false, error: metaErr };
+
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+  const { data, error } = await client
+    .from('accommodation_images')
+    .update({
+      caption: input.caption.trim() || null,
+      source_name: input.sourceName.trim(),
+      usage_rights: input.usageRights.trim(),
+      display_order: input.displayOrder,
+    })
+    .eq('id', input.id)
+    .select('*')
+    .maybeSingle();
+  if (error) return { ok: false, error: error.message };
+  if (!data) {
+    return { ok: false, error: 'Image was not updated (permission denied or record not found).' };
+  }
+  return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+}
+
+export async function reorderAccommodationImages(
+  updates: ReadonlyArray<{ id: string; displayOrder: number }>
+): Promise<
+  AdminMutationResult<{
+    succeededIds: string[];
+    failed: Array<{ id: string; error: string }>;
+  }>
+> {
+  if (updates.length === 0) {
+    return { ok: true, data: { succeededIds: [], failed: [] } };
+  }
+
+  // Validate all items before performing any write
+  const seenIds = new Set<string>();
+  for (const item of updates) {
+    if (!item.id.trim()) {
+      return { ok: false, error: 'Every reorder entry requires a valid image ID.' };
+    }
+    if (seenIds.has(item.id)) {
+      return { ok: false, error: 'Duplicate image ID found in reorder request.' };
+    }
+    seenIds.add(item.id);
+    const orderErr = validateDisplayOrder(item.displayOrder);
+    if (orderErr) {
+      return { ok: false, error: `Invalid display order: ${orderErr}` };
+    }
+  }
+
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+
+  const succeededIds: string[] = [];
+  const failed: Array<{ id: string; error: string }> = [];
+
+  for (const item of updates) {
+    const { data, error } = await client
+      .from('accommodation_images')
+      .update({ display_order: item.displayOrder })
+      .eq('id', item.id)
+      .select('id')
+      .maybeSingle();
+
+    if (error) {
+      failed.push({ id: item.id, error: error.message });
+    } else if (!data) {
+      failed.push({
+        id: item.id,
+        error: 'Image was not updated (permission denied or record not found).',
+      });
+    } else {
+      succeededIds.push(item.id);
+    }
+  }
+
+  if (failed.length > 0) {
+    const summary =
+      succeededIds.length > 0
+        ? `Partial reorder failure: ${succeededIds.length} updated, ${failed.length} failed (${failed[0].error}). Gallery reloaded to reflect actual order.`
+        : `Reorder failed: ${failed[0].error}`;
+    return {
+      ok: false,
+      error: summary,
+      data: { succeededIds, failed },
+    };
+  }
+
+  return { ok: true, data: { succeededIds, failed } };
 }
 
 export async function deleteAccommodationImage(id: string): Promise<AdminMutationResult> {
@@ -372,13 +494,17 @@ export async function setAccommodationCoverImage(
   coverImageUrl: string,
   coverImageSource: string
 ): Promise<AdminMutationResult<Accommodation>> {
+  const trimmedUrl = coverImageUrl.trim();
+  if (!isValidImagePathOrUrl(trimmedUrl)) {
+    return { ok: false, error: 'Cover image URL must be a valid root-relative path or http(s) URL.' };
+  }
   const { client, error: cfgErr } = getClientOrError();
   if (!client) return { ok: false, error: cfgErr ?? undefined };
   const { data, error } = await client
     .from('accommodations')
     .update({
-      cover_image_url: coverImageUrl,
-      cover_image_source: coverImageSource || null,
+      cover_image_url: trimmedUrl,
+      cover_image_source: coverImageSource.trim() || null,
     })
     .eq('id', accommodationId)
     .select('*')
@@ -386,6 +512,30 @@ export async function setAccommodationCoverImage(
   if (error) return { ok: false, error: error.message };
   if (!data) {
     return { ok: false, error: 'Cover image was not updated (permission denied or record not found).' };
+  }
+  return { ok: true, data: mapAccommodationRow(data as Record<string, unknown>) };
+}
+
+export async function clearAccommodationCoverImage(
+  accommodationId: string
+): Promise<AdminMutationResult<Accommodation>> {
+  if (!accommodationId.trim()) {
+    return { ok: false, error: 'Accommodation ID is required.' };
+  }
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+  const { data, error } = await client
+    .from('accommodations')
+    .update({
+      cover_image_url: null,
+      cover_image_source: null,
+    })
+    .eq('id', accommodationId)
+    .select('*')
+    .maybeSingle();
+  if (error) return { ok: false, error: error.message };
+  if (!data) {
+    return { ok: false, error: 'Cover image was not cleared (permission denied or record not found).' };
   }
   return { ok: true, data: mapAccommodationRow(data as Record<string, unknown>) };
 }

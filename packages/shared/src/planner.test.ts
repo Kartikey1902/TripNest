@@ -21,10 +21,18 @@ import { decodeWmoWeather, getOpenMeteoUrl, parseOpenMeteoResponse } from './wea
 import { wrapWithCuelinks } from './affiliates.ts';
 import { getStayPartnerLinks } from './partners.ts';
 import {
+  buildReorderedImages,
+  getCoordinatePairWarning,
   isAccommodationEligibleForPublic,
+  isValidHttpUrl,
+  isValidImagePathOrUrl,
   isValidSlug,
+  shouldClearCoverOnImageDelete,
   slugifyCatalogName,
+  sortAccommodationImages,
   validateAccommodationGovernance,
+  validateAccommodationImageMetadata,
+  validateDisplayOrder,
 } from './accommodations.ts';
 import { generateCircuitPlan } from './circuit.ts';
 import {
@@ -304,6 +312,283 @@ test('Phase C accommodation validation enforces sample, verification, and price 
       isVerified: true,
       isSampleData: true,
     }),
+    false
+  );
+  assert.equal(
+    isAccommodationEligibleForPublic({
+      listingStatus: 'draft',
+      isVerified: true,
+      isSampleData: false,
+    }),
+    false
+  );
+  assert.equal(
+    isAccommodationEligibleForPublic({
+      listingStatus: 'published',
+      isVerified: false,
+      isSampleData: false,
+    }),
+    false
+  );
+});
+
+test('Phase C Fix Batch 1: prices, coordinates, and URL validation regression tests', () => {
+  // Negative maximum price with NULL minimum
+  assert.ok(
+    validateAccommodationGovernance({
+      listingStatus: 'draft',
+      isSampleData: false,
+      isVerified: false,
+      indicativePriceMin: null,
+      indicativePriceMax: -500,
+    })
+  );
+
+  // Negative minimum price
+  assert.ok(
+    validateAccommodationGovernance({
+      listingStatus: 'draft',
+      isSampleData: false,
+      isVerified: false,
+      indicativePriceMin: -100,
+      indicativePriceMax: null,
+    })
+  );
+
+  // NaN and Infinity prices
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.ok(
+      validateAccommodationGovernance({
+        listingStatus: 'draft',
+        isSampleData: false,
+        isVerified: false,
+        indicativePriceMin: bad,
+        indicativePriceMax: null,
+      })
+    );
+    assert.ok(
+      validateAccommodationGovernance({
+        listingStatus: 'draft',
+        isSampleData: false,
+        isVerified: false,
+        indicativePriceMin: null,
+        indicativePriceMax: bad,
+      })
+    );
+  }
+
+  // Blank optional prices remain valid
+  assert.equal(
+    validateAccommodationGovernance({
+      listingStatus: 'draft',
+      isSampleData: false,
+      isVerified: false,
+      indicativePriceMin: null,
+      indicativePriceMax: null,
+      latitude: null,
+      longitude: null,
+    }),
+    null
+  );
+
+  // Invalid latitude and longitude (range, NaN, Infinity)
+  for (const badLat of [-91, 91, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.ok(
+      validateAccommodationGovernance({
+        listingStatus: 'draft',
+        isSampleData: false,
+        isVerified: false,
+        latitude: badLat,
+        longitude: 88.26,
+      })
+    );
+  }
+  for (const badLng of [-181, 181, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.ok(
+      validateAccommodationGovernance({
+        listingStatus: 'draft',
+        isSampleData: false,
+        isVerified: false,
+        latitude: 27.04,
+        longitude: badLng,
+      })
+    );
+  }
+  assert.equal(
+    validateAccommodationGovernance({
+      listingStatus: 'draft',
+      isSampleData: false,
+      isVerified: false,
+      latitude: 27.04,
+      longitude: 88.26,
+    }),
+    null
+  );
+
+  // Single-coordinate warning helper
+  assert.ok(getCoordinatePairWarning(27.04, null));
+  assert.ok(getCoordinatePairWarning(null, 88.26));
+  assert.equal(getCoordinatePairWarning(27.04, 88.26), null);
+  assert.equal(getCoordinatePairWarning(null, null), null);
+
+  // Valid HTTPS/HTTP URLs
+  assert.equal(isValidHttpUrl('https://example.com/stays/hillview'), true);
+  assert.equal(isValidHttpUrl('http://localhost:3000/'), true);
+  assert.equal(isValidHttpUrl('http://localhost:3000/test?ok=1#top'), true);
+  assert.equal(isValidHttpUrl('https://127.0.0.1:8080/'), true);
+
+  // Port boundaries (1..65535 valid; 0, >65535, empty, leading zeros, malformed invalid)
+  assert.equal(isValidHttpUrl('https://example.com:1/'), true);
+  assert.equal(isValidHttpUrl('http://example.com:80/'), true);
+  assert.equal(isValidHttpUrl('https://example.com:443/'), true);
+  assert.equal(isValidHttpUrl('http://example.com:3000/'), true);
+  assert.equal(isValidHttpUrl('https://example.com:65535/'), true);
+  assert.equal(isValidHttpUrl('https://example.com:0/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:080/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:65536/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:99999/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:9999999999/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:abc/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:80abc/'), false);
+  assert.equal(isValidHttpUrl('https://example.com:80:90/'), false);
+
+  // IPv6 (intentionally rejected for SQL/TS parity) and invalid IPv4
+  assert.equal(isValidHttpUrl('http://[::1]:3000/'), false);
+  assert.equal(isValidHttpUrl('https://[2001:db8::1]/'), false);
+  assert.equal(isValidHttpUrl('https://999.999.999.999/'), false);
+  assert.equal(isValidHttpUrl('https://127.0.1/'), false);
+
+  // Strict hostname label rules
+  assert.equal(isValidHttpUrl('https://example.com./'), false);
+  assert.equal(isValidHttpUrl('https://-bad.com/'), false);
+  assert.equal(isValidHttpUrl('https://bad-.com/'), false);
+  assert.equal(isValidHttpUrl('https://sub.-bad.com/'), false);
+  assert.equal(isValidHttpUrl('https://sub.bad-.com/'), false);
+  assert.equal(isValidHttpUrl('https://example..com/'), false);
+  assert.equal(isValidHttpUrl('https://.example.com/'), false);
+  assert.equal(isValidHttpUrl('https://sub.hotel-darjeeling.co.in/rooms'), true);
+
+  // Application-boundary trimming (SQL stays strict and rejects untrimmed direct writes)
+  assert.equal(isValidHttpUrl('  https://example.com/  '), true);
+
+  // Malformed HTTP URLs & disallowed schemes
+  assert.equal(isValidHttpUrl(''), false);
+  assert.equal(isValidHttpUrl('   '), false);
+  assert.equal(isValidHttpUrl('https://'), false);
+  assert.equal(isValidHttpUrl('https://   '), false);
+  assert.equal(isValidHttpUrl('https://bad host.com/page'), false);
+  assert.equal(isValidHttpUrl('https://example.com/bad path'), false);
+  assert.equal(isValidHttpUrl('https://user:pass@example.com/'), false);
+  assert.equal(isValidHttpUrl('https://user@example.com/'), false);
+  assert.equal(isValidHttpUrl('https://example.com\\evil'), false);
+  assert.equal(isValidHttpUrl('//example.com/scheme-relative'), false);
+  assert.equal(isValidHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isValidHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isValidHttpUrl('file:///etc/passwd'), false);
+  assert.equal(isValidHttpUrl('ftp://example.com/file'), false);
+
+  // Image paths & URLs
+  assert.equal(isValidImagePathOrUrl('/images/photo.jpg'), true);
+  assert.equal(isValidImagePathOrUrl('/images/darjeeling/stay.jpg'), true);
+  assert.equal(isValidImagePathOrUrl('/a'), true);
+  assert.equal(isValidImagePathOrUrl('https://example.com/photo.jpg'), true);
+  assert.equal(isValidImagePathOrUrl('//evil.com/tracker.png'), false);
+  assert.equal(isValidImagePathOrUrl('/'), false);
+  assert.equal(isValidImagePathOrUrl('/.hidden/file.jpg'), false);
+  assert.equal(isValidImagePathOrUrl('/\\evil.com/file.jpg'), false);
+  assert.equal(isValidImagePathOrUrl('/images/has space.jpg'), false);
+  assert.equal(isValidImagePathOrUrl('images/no-leading-slash.jpg'), false);
+  assert.equal(isValidImagePathOrUrl('javascript:alert(1)'), false);
+  assert.equal(isValidImagePathOrUrl('data:image/png;base64,AAAA'), false);
+});
+
+test('Phase C Fix Batch 2A: display order, metadata, reordering, and cover-clear helpers', () => {
+  // Display order validation
+  assert.equal(validateDisplayOrder(0), null);
+  assert.equal(validateDisplayOrder(1), null);
+  assert.equal(validateDisplayOrder(42), null);
+  assert.ok(validateDisplayOrder(-1));
+  assert.ok(validateDisplayOrder(1.5));
+  assert.ok(validateDisplayOrder(Number.NaN));
+  assert.ok(validateDisplayOrder(Number.POSITIVE_INFINITY));
+  assert.ok(validateDisplayOrder(Number.NEGATIVE_INFINITY));
+
+  // Image metadata validation
+  assert.equal(
+    validateAccommodationImageMetadata({
+      sourceName: 'Owner provided',
+      usageRights: 'Authorized by owner',
+      displayOrder: 0,
+    }),
+    null
+  );
+  assert.ok(
+    validateAccommodationImageMetadata({
+      sourceName: '   ',
+      usageRights: 'Authorized by owner',
+      displayOrder: 0,
+    })
+  );
+  assert.ok(
+    validateAccommodationImageMetadata({
+      sourceName: 'Owner provided',
+      usageRights: '',
+      displayOrder: 0,
+    })
+  );
+  assert.ok(
+    validateAccommodationImageMetadata({
+      sourceName: 'Owner provided',
+      usageRights: 'Authorized by owner',
+      displayOrder: 2.25,
+    })
+  );
+
+  // Deterministic sorting (displayOrder -> createdAt -> id)
+  const unsorted = [
+    { id: 'c', displayOrder: 2, createdAt: '2026-12-01T00:00:00Z' },
+    { id: 'b', displayOrder: 1, createdAt: '2026-12-01T00:00:00Z' },
+    { id: 'a', displayOrder: 1, createdAt: '2026-12-01T00:00:00Z' },
+    { id: 'd', displayOrder: 0, createdAt: '2026-12-02T00:00:00Z' },
+  ];
+  assert.deepEqual(
+    sortAccommodationImages(unsorted).map((i) => i.id),
+    ['d', 'a', 'b', 'c']
+  );
+
+  // Reordering produces normalized sequential displayOrder 0..n-1
+  assert.deepEqual(buildReorderedImages(unsorted, 2, 0), [
+    { id: 'b', displayOrder: 0 },
+    { id: 'd', displayOrder: 1 },
+    { id: 'a', displayOrder: 2 },
+    { id: 'c', displayOrder: 3 },
+  ]);
+  assert.deepEqual(buildReorderedImages(unsorted, 0, 1), [
+    { id: 'a', displayOrder: 0 },
+    { id: 'd', displayOrder: 1 },
+    { id: 'b', displayOrder: 2 },
+    { id: 'c', displayOrder: 3 },
+  ]);
+  assert.equal(buildReorderedImages(unsorted, 1, 1), null);
+  assert.equal(buildReorderedImages(unsorted, -1, 0), null);
+  assert.equal(buildReorderedImages(unsorted, 0, 99), null);
+
+  // Cover-clear decision logic on delete
+  assert.equal(
+    shouldClearCoverOnImageDelete('/images/a.jpg', '/images/a.jpg', ['/images/b.jpg']),
+    true
+  );
+  assert.equal(
+    shouldClearCoverOnImageDelete('/images/a.jpg', '/images/a.jpg', ['/images/a.jpg', '/images/b.jpg']),
+    false
+  );
+  assert.equal(
+    shouldClearCoverOnImageDelete('/images/b.jpg', '/images/a.jpg', ['/images/b.jpg']),
+    false
+  );
+  assert.equal(
+    shouldClearCoverOnImageDelete(null, '/images/a.jpg', []),
     false
   );
 });

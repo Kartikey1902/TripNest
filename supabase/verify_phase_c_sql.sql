@@ -54,6 +54,9 @@ DECLARE
   v_img_editor   uuid;
   v_img_admin    uuid;
   v_editor_draft uuid;
+  v_price_eq        uuid;
+  v_price_null_min  uuid;
+  v_price_null_both uuid;
 
   v_pre_partners bigint;
   v_pre_acc      bigint;
@@ -66,6 +69,9 @@ DECLARE
   v_distinct int;
   v_text text;
   v_cols text;
+  v_bool boolean;
+  v_case text;
+  v_constraint text;
 BEGIN
   -- 0A. Validate 3 distinct REAL accounts exist in auth.users with exact expected roles
   IF v_admin = v_editor OR v_admin = v_user OR v_editor = v_user THEN
@@ -114,7 +120,13 @@ BEGIN
          'phasec-draft',
          'phasec-sample',
          'phasec-editor-badpub',
-         'phasec-editor-draft'
+         'phasec-editor-draft',
+         'phasec-price-neg-max',
+         'phasec-price-neg-min',
+         'phasec-price-max-lt-min',
+         'phasec-price-equal',
+         'phasec-price-null-min',
+         'phasec-price-null-both'
        )
   ) THEN
     RAISE EXCEPTION 'ABORT: Fixture collision detected in public.accommodations (UUID or slug already exists).';
@@ -508,6 +520,28 @@ BEGIN
       );
     v_res := v_res || jsonb_build_array(jsonb_build_object('r','AUDIT','c','Admin governance (sponsor+featured) & img delete audited','e','2','a',v_cnt::text,'s',CASE WHEN v_cnt = 2 THEN 'PASS' ELSE 'FAIL' END));
 
+    -- Detailed Batch 1 multi-field audit verification using native JSONB types
+    SELECT count(*) INTO v_cnt FROM public.admin_audit_logs
+    WHERE admin_user_id = v_admin
+      AND entity_type = 'accommodation'
+      AND entity_id = v_draft::text
+      AND action = 'accommodation.sponsor'
+      AND details -> 'is_featured' = 'true'::jsonb
+      AND jsonb_typeof(details -> 'is_featured') = 'boolean'
+      AND (details -> 'changed_fields') ?& ARRAY['is_sponsored', 'is_featured']
+      AND details #> '{changes,is_sponsored,old}' = 'false'::jsonb
+      AND jsonb_typeof(details #> '{changes,is_sponsored,old}') = 'boolean'
+      AND details #> '{changes,is_sponsored,new}' = 'true'::jsonb
+      AND jsonb_typeof(details #> '{changes,is_sponsored,new}') = 'boolean'
+      AND details #> '{changes,is_featured,old}' = 'false'::jsonb
+      AND jsonb_typeof(details #> '{changes,is_featured,old}') = 'boolean'
+      AND details #> '{changes,is_featured,new}' = 'true'::jsonb
+      AND jsonb_typeof(details #> '{changes,is_featured,new}') = 'boolean';
+    v_res := v_res || jsonb_build_array(jsonb_build_object(
+      'r','AUDIT','c','Multi-field sponsor+featured old/new JSONB verified','e','1','a',v_cnt::text,
+      's',CASE WHEN v_cnt = 1 THEN 'PASS' ELSE 'FAIL' END
+    ));
+
     -- Confirm all 5 editor-positive mutations generated audit rows under v_editor
     SELECT count(*) INTO v_cnt FROM public.admin_audit_logs
     WHERE admin_user_id = v_editor
@@ -521,6 +555,203 @@ BEGIN
         ))
       );
     v_res := v_res || jsonb_build_array(jsonb_build_object('r','AUDIT','c','All 5 editor mutations audited (v_editor)','e','5','a',v_cnt::text,'s',CASE WHEN v_cnt = 5 THEN 'PASS' ELSE 'FAIL' END));
+
+    -- ========================================================================
+    -- Batch 1.1: URL helper, image path helper, and price CHECK assertions
+    -- (all executed inside the v_admin rollback-protected subtransaction)
+    -- ========================================================================
+
+    -- 1. public.is_valid_http_url(text) — positive cases (7; must return TRUE)
+    FOREACH v_case IN ARRAY ARRAY[
+      'https://example.com/',
+      'http://localhost:3000/test',
+      'https://127.0.0.1:8080/',
+      'https://example.com:1/',
+      'https://example.com:80/',
+      'https://example.com:443/',
+      'https://example.com:65535/'
+    ] LOOP
+      BEGIN
+        v_bool := public.is_valid_http_url(v_case);
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','URL','c','is_valid_http_url(+) ' || v_case,'e','true','a',coalesce(v_bool::text,'NULL'),
+          's',CASE WHEN v_bool IS TRUE THEN 'PASS' ELSE 'FAIL' END
+        ));
+      EXCEPTION WHEN OTHERS THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','URL','c','is_valid_http_url(+) ' || v_case,'e','true','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+        ));
+      END;
+    END LOOP;
+
+    -- 1B. public.is_valid_http_url(text) — negative cases (24; must return FALSE, no exception)
+    -- Note: leading-space (' https://example.com/') and trailing-space ('https://example.com/ ')
+    -- literals intentionally preserve literal ASCII spaces to test strict DB whitespace rejection.
+    FOREACH v_case IN ARRAY ARRAY[
+      'https://example.com:0/',
+      'https://example.com:080/',
+      'https://example.com:65536/',
+      'https://example.com:99999/',
+      'https://example.com:9999999999/',
+      'https://example.com:/',
+      'https://example.com:abc/',
+      'https://example.com:80abc/',
+      'https://example.com:80:90/',
+      'https://[::1]:3000/',
+      'https://[2001:db8::1]/',
+      'https://999.999.999.999/',
+      'https://127.0.1/',
+      'https://example.com./',
+      'https://-bad.com/',
+      'https://bad-.com/',
+      'https://example..com/',
+      'https://user:pass@example.com/',
+      'javascript:alert(1)',
+      '//example.com/path',
+      'https://example.com/has space',
+      ' https://example.com/',
+      'https://example.com/ ',
+      E'https://example.com/back\\slash'
+    ] LOOP
+      BEGIN
+        v_bool := public.is_valid_http_url(v_case);
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','URL','c','is_valid_http_url(-) ' || v_case,'e','false','a',coalesce(v_bool::text,'NULL'),
+          's',CASE WHEN v_bool IS FALSE THEN 'PASS' ELSE 'FAIL' END
+        ));
+      EXCEPTION WHEN OTHERS THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','URL','c','is_valid_http_url(-) ' || v_case,'e','false','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+        ));
+      END;
+    END LOOP;
+
+    -- 2. public.is_valid_image_path_or_url(text) — positive cases (must return TRUE)
+    FOREACH v_case IN ARRAY ARRAY[
+      '/images/photo.jpg',
+      '/a',
+      'https://example.com/photo.jpg'
+    ] LOOP
+      BEGIN
+        v_bool := public.is_valid_image_path_or_url(v_case);
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','IMG_URL','c','is_valid_image_path_or_url(+) ' || v_case,'e','true','a',coalesce(v_bool::text,'NULL'),
+          's',CASE WHEN v_bool IS TRUE THEN 'PASS' ELSE 'FAIL' END
+        ));
+      EXCEPTION WHEN OTHERS THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','IMG_URL','c','is_valid_image_path_or_url(+) ' || v_case,'e','true','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+        ));
+      END;
+    END LOOP;
+
+    -- 2B. public.is_valid_image_path_or_url(text) — negative cases (must return FALSE, no exception)
+    FOREACH v_case IN ARRAY ARRAY[
+      '/',
+      '//example.com/photo.jpg',
+      '/.hidden/photo.jpg',
+      '/images/has space.jpg',
+      E'/images/back\\slash.jpg',
+      'data:image/png;base64,AAAA',
+      'javascript:alert(1)'
+    ] LOOP
+      BEGIN
+        v_bool := public.is_valid_image_path_or_url(v_case);
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','IMG_URL','c','is_valid_image_path_or_url(-) ' || v_case,'e','false','a',coalesce(v_bool::text,'NULL'),
+          's',CASE WHEN v_bool IS FALSE THEN 'PASS' ELSE 'FAIL' END
+        ));
+      EXCEPTION WHEN OTHERS THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','IMG_URL','c','is_valid_image_path_or_url(-) ' || v_case,'e','false','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+        ));
+      END;
+    END LOOP;
+
+    -- 3. Price CHECK constraint assertions (exact constraint names from migration)
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Neg Max Test', 'phasec-price-neg-max', 'hotel', 'test', NULL, -500);
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','negative max with NULL min rejected','e','chk_indicative_price_max_non_negative','a','allowed','s','FAIL'
+      ));
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','negative max with NULL min rejected','e','chk_indicative_price_max_non_negative','a',coalesce(v_constraint,'unknown'),
+        's',CASE WHEN v_constraint = 'chk_indicative_price_max_non_negative' THEN 'PASS' ELSE 'FAIL' END
+      ));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Neg Min Test', 'phasec-price-neg-min', 'hotel', 'test', -100, NULL);
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','negative min rejected','e','accommodations_indicative_price_min_check','a','allowed','s','FAIL'
+      ));
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','negative min rejected','e','accommodations_indicative_price_min_check','a',coalesce(v_constraint,'unknown'),
+        's',CASE WHEN v_constraint = 'accommodations_indicative_price_min_check' THEN 'PASS' ELSE 'FAIL' END
+      ));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Max Lt Min Test', 'phasec-price-max-lt-min', 'hotel', 'test', 5000, 3000);
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','max < min rejected','e','chk_indicative_price_range','a','allowed','s','FAIL'
+      ));
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','max < min rejected','e','chk_indicative_price_range','a',coalesce(v_constraint,'unknown'),
+        's',CASE WHEN v_constraint = 'chk_indicative_price_range' THEN 'PASS' ELSE 'FAIL' END
+      ));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Equal Price Test', 'phasec-price-equal', 'hotel', 'test', 2500, 2500)
+      RETURNING id INTO v_price_eq;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','equal min and max allowed','e','inserted','a',CASE WHEN v_price_eq IS NOT NULL THEN 'inserted' ELSE 'null id' END,
+        's',CASE WHEN v_price_eq IS NOT NULL THEN 'PASS' ELSE 'FAIL' END
+      ));
+    EXCEPTION WHEN OTHERS THEN
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','equal min and max allowed','e','inserted','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+      ));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Null Min Non-Neg Max', 'phasec-price-null-min', 'hotel', 'test', NULL, 0)
+      RETURNING id INTO v_price_null_min;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','NULL min and non-negative max allowed','e','inserted','a',CASE WHEN v_price_null_min IS NOT NULL THEN 'inserted' ELSE 'null id' END,
+        's',CASE WHEN v_price_null_min IS NOT NULL THEN 'PASS' ELSE 'FAIL' END
+      ));
+    EXCEPTION WHEN OTHERS THEN
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','NULL min and non-negative max allowed','e','inserted','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+      ));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodations (destination_id, name, slug, category, description, indicative_price_min, indicative_price_max)
+      VALUES (v_dest, 'Both Prices Null', 'phasec-price-null-both', 'hotel', 'test', NULL, NULL)
+      RETURNING id INTO v_price_null_both;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','both min and max NULL allowed','e','inserted','a',CASE WHEN v_price_null_both IS NOT NULL THEN 'inserted' ELSE 'null id' END,
+        's',CASE WHEN v_price_null_both IS NOT NULL THEN 'PASS' ELSE 'FAIL' END
+      ));
+    EXCEPTION WHEN OTHERS THEN
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','PRICE','c','both min and max NULL allowed','e','inserted','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+      ));
+    END;
 
     -- Roll back ALL synthetic fixtures & trigger audit rows cleanly
     RAISE EXCEPTION USING ERRCODE = 'P0099';
@@ -558,7 +789,10 @@ BEGIN
     coalesce(v_img_draft::text, '__none__'),
     coalesce(v_img_sample::text, '__none__'),
     coalesce(v_img_editor::text, '__none__'),
-    coalesce(v_img_admin::text, '__none__')
+    coalesce(v_img_admin::text, '__none__'),
+    coalesce(v_price_eq::text, '__none__'),
+    coalesce(v_price_null_min::text, '__none__'),
+    coalesce(v_price_null_both::text, '__none__')
   );
   v_res := v_res || jsonb_build_array(jsonb_build_object('r','CLEANUP','c','No fixture entity IDs in audit logs','e','0','a',v_post_cnt::text,'s',CASE WHEN v_post_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
 

@@ -46,6 +46,56 @@ begin
 end $$;
 
 -- ----------------------------------------------------------------------------
+-- 0B. Pure URL validation helpers for CHECK constraints (no network, immutable)
+--     - Strict DB boundary: leading/trailing or internal whitespace is rejected.
+--       Application services trim inputs before writing to PostgreSQL.
+--     - Ports must be explicit integers 1..65535 (no leading zeros, no unsafe casts).
+--     - Bracketed IPv6 literals are intentionally rejected (matches TypeScript).
+--     - Hostname labels must start and end with [a-z0-9] (no trailing/double dots
+--       or leading/trailing hyphens); all-numeric hosts must be valid IPv4 quads.
+-- ----------------------------------------------------------------------------
+create or replace function public.is_valid_http_url(u text)
+returns boolean
+language sql
+immutable
+set search_path = pg_catalog
+as $$
+  select u is not null
+    and char_length(u) > 0
+    and u !~ '[[:space:][:cntrl:]]'
+    and u !~ '\\'
+    and u !~ '^//'
+    and u ~* '^https?://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#].*)?$'
+    and coalesce(
+      substring(lower(u) from '^https?://([^/:?#]+)') !~ '^[0-9.]+$'
+      or substring(lower(u) from '^https?://([^/:?#]+)') ~ '^(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$',
+      false
+    );
+$$;
+
+create or replace function public.is_valid_image_path_or_url(u text)
+returns boolean
+language sql
+immutable
+set search_path = pg_catalog
+as $$
+  select u is not null
+    and char_length(u) > 0
+    and u !~ '[[:space:][:cntrl:]]'
+    and u !~ '\\'
+    and (
+      public.is_valid_http_url(u)
+      or (u ~ '^/[^/]' and u !~ '^/\.')
+    );
+$$;
+
+revoke all on function public.is_valid_http_url(text) from public;
+grant execute on function public.is_valid_http_url(text) to anon, authenticated;
+
+revoke all on function public.is_valid_image_path_or_url(text) from public;
+grant execute on function public.is_valid_image_path_or_url(text) to anon, authenticated;
+
+-- ----------------------------------------------------------------------------
 -- 1. public.partners (private directory — NO affiliate credentials/commissions)
 -- ----------------------------------------------------------------------------
 create table if not exists public.partners (
@@ -63,7 +113,7 @@ create table if not exists public.partners (
       'local_business'
     )
   ),
-  website_url text check (website_url is null or website_url ~ '^https?://'),
+  website_url text constraint chk_partners_website_url_valid check (website_url is null or public.is_valid_http_url(website_url)),
   contact_name text,
   contact_email text,
   contact_phone text,
@@ -112,18 +162,15 @@ create table if not exists public.accommodations (
     price_range_label is null or price_range_label in ('budget', 'mid_range', 'boutique', 'luxury')
   ),
   indicative_price_min integer check (indicative_price_min is null or indicative_price_min >= 0),
-  indicative_price_max integer check (
-    indicative_price_max is null
-    or (indicative_price_min is null or indicative_price_max >= indicative_price_min)
-  ),
+  indicative_price_max integer constraint chk_indicative_price_max_non_negative check (indicative_price_max is null or indicative_price_max >= 0),
   currency text not null default 'INR' check (char_length(currency) = 3),
   booking_provider text,
-  external_website_url text check (external_website_url is null or external_website_url ~ '^https?://'),
-  booking_url text check (booking_url is null or booking_url ~ '^https?://'),
+  external_website_url text constraint chk_accommodations_external_url_valid check (external_website_url is null or public.is_valid_http_url(external_website_url)),
+  booking_url text constraint chk_accommodations_booking_url_valid check (booking_url is null or public.is_valid_http_url(booking_url)),
   contact_phone text,
   contact_email text,
   contact_authorized boolean not null default false,
-  cover_image_url text check (cover_image_url is null or cover_image_url ~ '^(/|https?://)'),
+  cover_image_url text constraint chk_accommodations_cover_image_url_valid check (cover_image_url is null or public.is_valid_image_path_or_url(cover_image_url)),
   cover_image_source text,
   listing_status text not null default 'draft' check (
     listing_status in ('draft', 'published', 'paused', 'archived')
@@ -137,6 +184,12 @@ create table if not exists public.accommodations (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
 
+  constraint chk_indicative_price_range
+    check (
+      indicative_price_min is null
+      or indicative_price_max is null
+      or indicative_price_max >= indicative_price_min
+    ),
   constraint chk_no_published_sample_data
     check (not (listing_status = 'published' and is_sample_data = true)),
   constraint chk_published_requires_verified
@@ -154,13 +207,91 @@ create trigger trg_accommodations_updated_at
 create table if not exists public.accommodation_images (
   id uuid primary key default gen_random_uuid(),
   accommodation_id uuid not null references public.accommodations (id) on delete cascade,
-  image_url text not null check (image_url ~ '^(/|https?://)'),
+  image_url text not null constraint chk_accommodation_images_url_valid check (public.is_valid_image_path_or_url(image_url)),
   caption text,
   source_name text not null check (char_length(btrim(source_name)) > 0),
   usage_rights text not null check (char_length(btrim(usage_rights)) > 0),
   display_order integer not null default 0 check (display_order >= 0),
   created_at timestamptz not null default now()
 );
+
+-- Idempotent constraint upgrade for environments where an earlier Phase C draft ran
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodations'::regclass
+      and conname = 'chk_indicative_price_range'
+  ) then
+    alter table public.accommodations
+      add constraint chk_indicative_price_range
+      check (
+        indicative_price_min is null
+        or indicative_price_max is null
+        or indicative_price_max >= indicative_price_min
+      );
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodations'::regclass
+      and conname = 'chk_indicative_price_max_non_negative'
+  ) then
+    alter table public.accommodations
+      add constraint chk_indicative_price_max_non_negative
+      check (indicative_price_max is null or indicative_price_max >= 0);
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.partners'::regclass
+      and conname = 'chk_partners_website_url_valid'
+  ) then
+    alter table public.partners
+      add constraint chk_partners_website_url_valid
+      check (website_url is null or public.is_valid_http_url(website_url));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodations'::regclass
+      and conname = 'chk_accommodations_external_url_valid'
+  ) then
+    alter table public.accommodations
+      add constraint chk_accommodations_external_url_valid
+      check (external_website_url is null or public.is_valid_http_url(external_website_url));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodations'::regclass
+      and conname = 'chk_accommodations_booking_url_valid'
+  ) then
+    alter table public.accommodations
+      add constraint chk_accommodations_booking_url_valid
+      check (booking_url is null or public.is_valid_http_url(booking_url));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodations'::regclass
+      and conname = 'chk_accommodations_cover_image_url_valid'
+  ) then
+    alter table public.accommodations
+      add constraint chk_accommodations_cover_image_url_valid
+      check (cover_image_url is null or public.is_valid_image_path_or_url(cover_image_url));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.accommodation_images'::regclass
+      and conname = 'chk_accommodation_images_url_valid'
+  ) then
+    alter table public.accommodation_images
+      add constraint chk_accommodation_images_url_valid
+      check (public.is_valid_image_path_or_url(image_url));
+  end if;
+end $$;
 
 -- ----------------------------------------------------------------------------
 -- 4. Indexes
@@ -313,6 +444,8 @@ declare
   v_action text;
   v_entity_id text;
   v_details jsonb;
+  v_changed_fields text[] := '{}'::text[];
+  v_changes jsonb := '{}'::jsonb;
 begin
   if tg_table_name = 'partners' then
     if tg_op = 'INSERT' then
@@ -323,17 +456,33 @@ begin
         'status', new.status, 'is_sample_data', new.is_sample_data
       );
     elsif tg_op = 'UPDATE' then
+      if new.status is distinct from old.status then
+        v_changed_fields := array_append(v_changed_fields, 'status');
+        v_changes := v_changes || jsonb_build_object('status', jsonb_build_object('old', old.status, 'new', new.status));
+      end if;
+      if new.partner_type is distinct from old.partner_type then
+        v_changed_fields := array_append(v_changed_fields, 'partner_type');
+        v_changes := v_changes || jsonb_build_object('partner_type', jsonb_build_object('old', old.partner_type, 'new', new.partner_type));
+      end if;
+      if new.is_sample_data is distinct from old.is_sample_data then
+        v_changed_fields := array_append(v_changed_fields, 'is_sample_data');
+        v_changes := v_changes || jsonb_build_object('is_sample_data', jsonb_build_object('old', old.is_sample_data, 'new', new.is_sample_data));
+      end if;
       v_action := 'partner.update';
       v_entity_id := new.id::text;
       v_details := jsonb_build_object(
         'name', new.name, 'slug', new.slug, 'partner_type', new.partner_type,
-        'status', new.status, 'prev_status', old.status, 'is_sample_data', new.is_sample_data
+        'status', new.status, 'prev_status', old.status,
+        'is_sample_data', new.is_sample_data,
+        'changed_fields', to_jsonb(v_changed_fields),
+        'changes', v_changes
       );
     else
       v_action := 'partner.delete';
       v_entity_id := old.id::text;
       v_details := jsonb_build_object(
-        'name', old.name, 'slug', old.slug, 'partner_type', old.partner_type
+        'name', old.name, 'slug', old.slug, 'partner_type', old.partner_type,
+        'status', old.status, 'is_sample_data', old.is_sample_data
       );
     end if;
 
@@ -342,11 +491,22 @@ begin
       v_action := 'accommodation.create';
       v_entity_id := new.id::text;
       v_details := jsonb_build_object(
-        'name', new.name, 'slug', new.slug, 'destination_id', new.destination_id,
-        'category', new.category, 'listing_status', new.listing_status,
-        'is_verified', new.is_verified, 'is_sample_data', new.is_sample_data
+        'name', new.name,
+        'slug', new.slug,
+        'destination_id', new.destination_id,
+        'category', new.category,
+        'partner_id', new.partner_id,
+        'listing_status', new.listing_status,
+        'is_verified', new.is_verified,
+        'is_featured', new.is_featured,
+        'is_sponsored', new.is_sponsored,
+        'is_sample_data', new.is_sample_data,
+        'contact_authorized', new.contact_authorized,
+        'last_verified_at', new.last_verified_at,
+        'verified_source', new.verified_source
       );
     elsif tg_op = 'UPDATE' then
+      -- Preserve primary action naming convention for the highest-precedence governance transition
       if new.listing_status is distinct from old.listing_status then
         v_action := case new.listing_status
           when 'published' then 'accommodation.publish'
@@ -363,19 +523,79 @@ begin
       else
         v_action := 'accommodation.update';
       end if;
+
+      -- Capture EVERY changed governance / partner field with explicit old/new values
+      if new.listing_status is distinct from old.listing_status then
+        v_changed_fields := array_append(v_changed_fields, 'listing_status');
+        v_changes := v_changes || jsonb_build_object('listing_status', jsonb_build_object('old', old.listing_status, 'new', new.listing_status));
+      end if;
+      if new.is_verified is distinct from old.is_verified then
+        v_changed_fields := array_append(v_changed_fields, 'is_verified');
+        v_changes := v_changes || jsonb_build_object('is_verified', jsonb_build_object('old', old.is_verified, 'new', new.is_verified));
+      end if;
+      if new.is_sponsored is distinct from old.is_sponsored then
+        v_changed_fields := array_append(v_changed_fields, 'is_sponsored');
+        v_changes := v_changes || jsonb_build_object('is_sponsored', jsonb_build_object('old', old.is_sponsored, 'new', new.is_sponsored));
+      end if;
+      if new.is_featured is distinct from old.is_featured then
+        v_changed_fields := array_append(v_changed_fields, 'is_featured');
+        v_changes := v_changes || jsonb_build_object('is_featured', jsonb_build_object('old', old.is_featured, 'new', new.is_featured));
+      end if;
+      if new.is_sample_data is distinct from old.is_sample_data then
+        v_changed_fields := array_append(v_changed_fields, 'is_sample_data');
+        v_changes := v_changes || jsonb_build_object('is_sample_data', jsonb_build_object('old', old.is_sample_data, 'new', new.is_sample_data));
+      end if;
+      if new.contact_authorized is distinct from old.contact_authorized then
+        v_changed_fields := array_append(v_changed_fields, 'contact_authorized');
+        v_changes := v_changes || jsonb_build_object('contact_authorized', jsonb_build_object('old', old.contact_authorized, 'new', new.contact_authorized));
+      end if;
+      if new.partner_id is distinct from old.partner_id then
+        v_changed_fields := array_append(v_changed_fields, 'partner_id');
+        v_changes := v_changes || jsonb_build_object('partner_id', jsonb_build_object('old', old.partner_id, 'new', new.partner_id));
+      end if;
+      if new.last_verified_at is distinct from old.last_verified_at then
+        v_changed_fields := array_append(v_changed_fields, 'last_verified_at');
+        v_changes := v_changes || jsonb_build_object('last_verified_at', jsonb_build_object('old', old.last_verified_at, 'new', new.last_verified_at));
+      end if;
+      if new.verified_source is distinct from old.verified_source then
+        v_changed_fields := array_append(v_changed_fields, 'verified_source');
+        v_changes := v_changes || jsonb_build_object('verified_source', jsonb_build_object('old', old.verified_source, 'new', new.verified_source));
+      end if;
+
       v_entity_id := new.id::text;
       v_details := jsonb_build_object(
-        'name', new.name, 'slug', new.slug, 'destination_id', new.destination_id,
-        'listing_status', new.listing_status, 'prev_status', old.listing_status,
-        'is_verified', new.is_verified, 'is_sponsored', new.is_sponsored,
-        'is_featured', new.is_featured, 'is_sample_data', new.is_sample_data,
-        'contact_authorized', new.contact_authorized
+        'name', new.name,
+        'slug', new.slug,
+        'destination_id', new.destination_id,
+        'partner_id', new.partner_id,
+        'listing_status', new.listing_status,
+        'prev_status', old.listing_status,
+        'is_verified', new.is_verified,
+        'is_sponsored', new.is_sponsored,
+        'is_featured', new.is_featured,
+        'is_sample_data', new.is_sample_data,
+        'contact_authorized', new.contact_authorized,
+        'last_verified_at', new.last_verified_at,
+        'verified_source', new.verified_source,
+        'changed_fields', to_jsonb(v_changed_fields),
+        'changes', v_changes
       );
     else
       v_action := 'accommodation.delete';
       v_entity_id := old.id::text;
       v_details := jsonb_build_object(
-        'name', old.name, 'slug', old.slug, 'destination_id', old.destination_id
+        'name', old.name,
+        'slug', old.slug,
+        'destination_id', old.destination_id,
+        'partner_id', old.partner_id,
+        'listing_status', old.listing_status,
+        'is_verified', old.is_verified,
+        'is_featured', old.is_featured,
+        'is_sponsored', old.is_sponsored,
+        'is_sample_data', old.is_sample_data,
+        'contact_authorized', old.contact_authorized,
+        'last_verified_at', old.last_verified_at,
+        'verified_source', old.verified_source
       );
     end if;
 
@@ -388,17 +608,32 @@ begin
         'usage_rights', new.usage_rights, 'display_order', new.display_order
       );
     elsif tg_op = 'UPDATE' then
+      if new.display_order is distinct from old.display_order then
+        v_changed_fields := array_append(v_changed_fields, 'display_order');
+        v_changes := v_changes || jsonb_build_object('display_order', jsonb_build_object('old', old.display_order, 'new', new.display_order));
+      end if;
+      if new.source_name is distinct from old.source_name then
+        v_changed_fields := array_append(v_changed_fields, 'source_name');
+        v_changes := v_changes || jsonb_build_object('source_name', jsonb_build_object('old', old.source_name, 'new', new.source_name));
+      end if;
+      if new.usage_rights is distinct from old.usage_rights then
+        v_changed_fields := array_append(v_changed_fields, 'usage_rights');
+        v_changes := v_changes || jsonb_build_object('usage_rights', jsonb_build_object('old', old.usage_rights, 'new', new.usage_rights));
+      end if;
       v_action := 'accommodation_image.update';
       v_entity_id := new.id::text;
       v_details := jsonb_build_object(
         'accommodation_id', new.accommodation_id, 'source_name', new.source_name,
-        'display_order', new.display_order
+        'usage_rights', new.usage_rights, 'display_order', new.display_order,
+        'changed_fields', to_jsonb(v_changed_fields),
+        'changes', v_changes
       );
     else
       v_action := 'accommodation_image.delete';
       v_entity_id := old.id::text;
       v_details := jsonb_build_object(
-        'accommodation_id', old.accommodation_id, 'source_name', old.source_name
+        'accommodation_id', old.accommodation_id, 'source_name', old.source_name,
+        'usage_rights', old.usage_rights, 'display_order', old.display_order
       );
     end if;
   end if;
