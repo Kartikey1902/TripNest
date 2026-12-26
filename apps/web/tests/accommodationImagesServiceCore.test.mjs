@@ -4,10 +4,22 @@ import {
   ACCOMMODATION_IMAGES_BUCKET,
   DEFAULT_SIGNED_URL_TTL_SECONDS,
   MAX_ACCOMMODATION_IMAGE_BYTES,
+  SIGNED_PREVIEW_REFRESH_BUFFER_MS,
+  applyCurrentSignedPreviewUpdate,
+  buildSignedPreviewEntries,
+  canAddImageToGallery,
   createAccommodationImageSignedUrlsCore,
   deleteAccommodationImageCore,
+  filterCurrentSignedPreviewPaths,
+  formatUploadFailureMessage,
+  getNextSignedPreviewRefreshDelayMs,
+  getOwnedGalleryStoragePaths,
+  getStoragePathsNeedingSigning,
+  isSignedPreviewValid,
+  loadGallerySafely,
   mapAccommodationImageRowStrict,
   queueManualOrphanStorageCleanupCore,
+  shouldApplySignedPreviewResult,
   uploadAccommodationImageCore,
 } from '../src/lib/accommodationImagesServiceCore.ts';
 
@@ -339,4 +351,240 @@ test('queueManualOrphanStorageCleanupCore invokes RPC with trimmed path', async 
     args: { p_storage_path: OBJ_PATH },
   });
   assert.deepEqual(res, { ok: true, data: { queueId: 'q-123', storagePath: OBJ_PATH } });
+});
+
+test('signed preview lifecycle helpers manage ephemeral TTL, refresh buffer, and expiry cleanly', () => {
+  const now = 1_000_000;
+  const entries = buildSignedPreviewEntries({ [OBJ_PATH]: 'https://signed.example/a' }, 300, now);
+  assert.equal(entries[OBJ_PATH].expiresAtMs, now + 300_000);
+  assert.equal(isSignedPreviewValid(entries[OBJ_PATH], now), true);
+  assert.equal(
+    isSignedPreviewValid(entries[OBJ_PATH], now + 300_000 - SIGNED_PREVIEW_REFRESH_BUFFER_MS),
+    false
+  );
+  assert.deepEqual(getStoragePathsNeedingSigning([OBJ_PATH, OBJ_PATH], entries, now), []);
+  assert.deepEqual(
+    getStoragePathsNeedingSigning(
+      [OBJ_PATH, 'other/path.png'],
+      entries,
+      now + 300_000 - SIGNED_PREVIEW_REFRESH_BUFFER_MS
+    ),
+    [OBJ_PATH, 'other/path.png']
+  );
+  assert.equal(
+    getNextSignedPreviewRefreshDelayMs(entries, now),
+    300_000 - SIGNED_PREVIEW_REFRESH_BUFFER_MS
+  );
+  assert.equal(getNextSignedPreviewRefreshDelayMs(entries, now + 300_000), 1000);
+  assert.equal(getNextSignedPreviewRefreshDelayMs({}, now), null);
+});
+
+test('formatUploadFailureMessage surfaces queued cleanup and pending reconciliation clearly', () => {
+  assert.equal(
+    formatUploadFailureMessage({ error: 'Rejected', cleanupQueued: true }),
+    'Rejected Cleanup of the uploaded storage file has been queued.'
+  );
+  assert.equal(
+    formatUploadFailureMessage({ error: 'Timed out', reconciliationPending: true }),
+    'Timed out Background reconciliation is pending — please refresh the gallery before retrying.'
+  );
+  assert.equal(formatUploadFailureMessage({ error: 'Invalid file' }), 'Invalid file');
+});
+
+test('getNextSignedPreviewRefreshDelayMs excludes errored paths to prevent 1s retry loops', () => {
+  const now = 2_000_000;
+  const expiredPath = `${ACC_ID}/expired.png`;
+  const healthyPath = `${ACC_ID}/healthy.png`;
+  const cache = {
+    [expiredPath]: { url: 'https://signed.example/exp', expiresAtMs: now - 5_000 },
+    [healthyPath]: { url: 'https://signed.example/ok', expiresAtMs: now + 300_000 },
+  };
+  // Without exclusion, expired entry triggers refresh in 1000ms
+  assert.equal(getNextSignedPreviewRefreshDelayMs(cache, now), 1000);
+  // Once marked errored, expired path is excluded and only healthy path schedules refresh
+  assert.equal(
+    getNextSignedPreviewRefreshDelayMs(cache, now, SIGNED_PREVIEW_REFRESH_BUFFER_MS, {
+      [expiredPath]: 'Preview URL unavailable',
+    }),
+    270_000
+  );
+  // When all paths are errored, no timer is scheduled at all (null)
+  assert.equal(
+    getNextSignedPreviewRefreshDelayMs(cache, now, SIGNED_PREVIEW_REFRESH_BUFFER_MS, new Set([expiredPath, healthyPath])),
+    null
+  );
+});
+
+test('gallery ownership & stale-response guards prevent cross-accommodation signing', () => {
+  const otherAccId = '99999999-2222-4aaa-8bbb-555555555555';
+  const imagesFromA = [
+    {
+      id: 's1',
+      accommodationId: ACC_ID,
+      sourceType: 'storage',
+      imageUrl: null,
+      storagePath: OBJ_PATH,
+      mimeType: 'image/png',
+      fileSizeBytes: 1024,
+      caption: '',
+      sourceName: 'Owner',
+      usageRights: 'Authorized',
+      displayOrder: 0,
+      createdAt: '2026-12-27T00:00:00Z',
+    },
+    {
+      id: 'u1',
+      accommodationId: ACC_ID,
+      sourceType: 'url',
+      imageUrl: '/images/stay.jpg',
+      storagePath: null,
+      mimeType: null,
+      fileSizeBytes: null,
+      caption: '',
+      sourceName: 'Owner',
+      usageRights: 'Authorized',
+      displayOrder: 1,
+      createdAt: '2026-12-27T00:00:00Z',
+    },
+  ];
+
+  // After switching activeAccommodationId to B while galleryOwnerId is still A -> ZERO paths returned
+  assert.deepEqual(
+    getOwnedGalleryStoragePaths({
+      activeAccommodationId: otherAccId,
+      galleryOwnerId: ACC_ID,
+      images: imagesFromA,
+    }),
+    []
+  );
+  // While activeAccommodationId matches galleryOwnerId -> only storage paths owned by A
+  assert.deepEqual(
+    getOwnedGalleryStoragePaths({
+      activeAccommodationId: ACC_ID,
+      galleryOwnerId: ACC_ID,
+      images: imagesFromA,
+    }),
+    [OBJ_PATH]
+  );
+
+  // Late response from old accommodation or old generation MUST be ignored
+  assert.equal(
+    shouldApplySignedPreviewResult({
+      requestOwnerId: ACC_ID,
+      activeOwnerId: otherAccId,
+      requestGen: 1,
+      activeGen: 2,
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplySignedPreviewResult({
+      requestOwnerId: ACC_ID,
+      activeOwnerId: ACC_ID,
+      requestGen: 1,
+      activeGen: 2,
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplySignedPreviewResult({
+      requestOwnerId: ACC_ID,
+      activeOwnerId: null,
+      requestGen: 1,
+      activeGen: 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldApplySignedPreviewResult({
+      requestOwnerId: ACC_ID,
+      activeOwnerId: ACC_ID,
+      requestGen: 2,
+      activeGen: 2,
+    }),
+    true
+  );
+});
+
+test('canAddImageToGallery blocks upload/URL add until active gallery finishes loading', () => {
+  const otherAccId = '99999999-2222-4aaa-8bbb-555555555555';
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: ACC_ID, galleryOwnerId: null, loading: true }),
+    false
+  );
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: ACC_ID, galleryOwnerId: null, loading: false }),
+    false
+  );
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: ACC_ID, galleryOwnerId: otherAccId, loading: false }),
+    false
+  );
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: ACC_ID, galleryOwnerId: ACC_ID, loading: true }),
+    false
+  );
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: null, galleryOwnerId: ACC_ID, loading: false }),
+    false
+  );
+  assert.equal(
+    canAddImageToGallery({ activeAccommodationId: ACC_ID, galleryOwnerId: ACC_ID, loading: false }),
+    true
+  );
+});
+
+test('per-path signed-preview sequence guards stop stale responses and clear errors on success', () => {
+  const pathA = `${ACC_ID}/a.png`;
+  const pathB = `${ACC_ID}/b.png`;
+
+  // Req 1 started for [A, B] (seq 1, 2); Req 2 later started for [A] (seq 3).
+  const req1Seq = new Map([[pathA, 1], [pathB, 2]]);
+  const req2Seq = new Map([[pathA, 3]]);
+  const latestSeq = new Map([[pathA, 3], [pathB, 2]]);
+
+  // When Req 1 returns late, it MUST only touch pathB — never overwrite newer pathA
+  assert.deepEqual(filterCurrentSignedPreviewPaths([pathA, pathB], req1Seq, latestSeq), [pathB]);
+  assert.deepEqual(filterCurrentSignedPreviewPaths([pathA], req2Seq, latestSeq), [pathA]);
+
+  // Successful current request for pathA clears any stale signing error on pathA
+  const afterSuccess = applyCurrentSignedPreviewUpdate({
+    currentPaths: [pathA],
+    freshEntries: { [pathA]: { url: 'https://signed.example/new-a', expiresAtMs: 9_999 } },
+    prevPreviews: { [pathA]: { url: 'https://signed.example/old-a', expiresAtMs: 1_000 } },
+    prevErrors: { [pathA]: 'Previous transient error', [pathB]: 'Still broken' },
+  });
+  assert.equal(afterSuccess.nextPreviews[pathA].url, 'https://signed.example/new-a');
+  assert.equal(pathA in afterSuccess.nextErrors, false);
+  assert.equal(afterSuccess.nextErrors[pathB], 'Still broken');
+
+  // Late failure scoped only to currentPaths=[pathB] must leave pathA preview & no-error intact
+  const afterPartialFail = applyCurrentSignedPreviewUpdate({
+    currentPaths: [pathB],
+    freshEntries: {},
+    prevPreviews: afterSuccess.nextPreviews,
+    prevErrors: afterSuccess.nextErrors,
+    errorMessage: 'Sign failed',
+  });
+  assert.equal(afterPartialFail.nextPreviews[pathA].url, 'https://signed.example/new-a');
+  assert.equal(pathA in afterPartialFail.nextErrors, false);
+  assert.equal(afterPartialFail.nextErrors[pathB], 'Sign failed');
+});
+
+test('loadGallerySafely converts unexpected rejections into explicit failure results', async () => {
+  const rejectedErr = await loadGallerySafely(async () => {
+    throw new Error('Network connection dropped');
+  });
+  assert.deepEqual(rejectedErr, { ok: false, error: 'Network connection dropped' });
+
+  const rejectedBlank = await loadGallerySafely(async () => {
+    throw 'non-error rejection';
+  });
+  assert.deepEqual(rejectedBlank, { ok: false, error: 'Could not load gallery images.' });
+
+  const emptyErr = await loadGallerySafely(async () => ({ ok: false, error: '   ' }));
+  assert.deepEqual(emptyErr, { ok: false, error: 'Could not load gallery images.' });
+
+  const okRes = await loadGallerySafely(async () => ({ ok: true, data: ['img-1'] }));
+  assert.deepEqual(okRes, { ok: true, data: ['img-1'] });
 });

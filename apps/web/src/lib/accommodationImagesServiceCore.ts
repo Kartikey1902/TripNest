@@ -10,7 +10,228 @@ import type {
 
 export const ACCOMMODATION_IMAGES_BUCKET = 'accommodation-images' as const;
 export const DEFAULT_SIGNED_URL_TTL_SECONDS = 300;
+export const SIGNED_PREVIEW_REFRESH_BUFFER_MS = 30_000;
 export const MAX_ACCOMMODATION_IMAGE_BYTES = 5_242_880; // 5 MiB exact
+
+export interface SignedPreviewEntry {
+  url: string;
+  expiresAtMs: number;
+}
+
+export function isSignedPreviewValid(
+  entry: SignedPreviewEntry | undefined,
+  nowMs: number = Date.now(),
+  bufferMs: number = SIGNED_PREVIEW_REFRESH_BUFFER_MS
+): boolean {
+  if (!entry || !entry.url) return false;
+  return entry.expiresAtMs - bufferMs > nowMs;
+}
+
+export function getStoragePathsNeedingSigning(
+  storagePaths: readonly string[],
+  cache: Readonly<Record<string, SignedPreviewEntry | undefined>>,
+  nowMs: number = Date.now(),
+  bufferMs: number = SIGNED_PREVIEW_REFRESH_BUFFER_MS
+): string[] {
+  const needed = new Set<string>();
+  for (const raw of storagePaths) {
+    const path = raw.trim();
+    if (!path) continue;
+    if (!isSignedPreviewValid(cache[path], nowMs, bufferMs)) {
+      needed.add(path);
+    }
+  }
+  return Array.from(needed);
+}
+
+export function buildSignedPreviewEntries(
+  urlsByPath: Readonly<Record<string, string>>,
+  ttlSeconds: number = DEFAULT_SIGNED_URL_TTL_SECONDS,
+  nowMs: number = Date.now()
+): Record<string, SignedPreviewEntry> {
+  const safeTtlMs = Math.max(1, ttlSeconds) * 1000;
+  const out: Record<string, SignedPreviewEntry> = {};
+  for (const [path, url] of Object.entries(urlsByPath)) {
+    if (path && url) {
+      out[path] = { url, expiresAtMs: nowMs + safeTtlMs };
+    }
+  }
+  return out;
+}
+
+export function getNextSignedPreviewRefreshDelayMs(
+  cache: Readonly<Record<string, SignedPreviewEntry | undefined>>,
+  nowMs: number = Date.now(),
+  bufferMs: number = SIGNED_PREVIEW_REFRESH_BUFFER_MS,
+  excludedPaths?: ReadonlySet<string> | Readonly<Record<string, unknown>>
+): number | null {
+  const isExcluded = (path: string): boolean => {
+    if (!excludedPaths) return false;
+    if (excludedPaths instanceof Set) return excludedPaths.has(path);
+    return Boolean((excludedPaths as Readonly<Record<string, unknown>>)[path]);
+  };
+
+  let earliestMs: number | null = null;
+  for (const [path, entry] of Object.entries(cache)) {
+    if (isExcluded(path)) continue;
+    if (!entry || !entry.url) continue;
+    const refreshAt = entry.expiresAtMs - bufferMs;
+    const delay = refreshAt - nowMs;
+    if (earliestMs === null || delay < earliestMs) {
+      earliestMs = delay;
+    }
+  }
+  if (earliestMs === null) return null;
+  return Math.max(1000, earliestMs);
+}
+
+/**
+ * Returns storage paths eligible for signing ONLY when the loaded gallery
+ * belongs to the currently active accommodation ID (prevents signing stale
+ * paths during accommodation switches).
+ */
+export function getOwnedGalleryStoragePaths(input: {
+  activeAccommodationId: string | null;
+  galleryOwnerId: string | null;
+  images: ReadonlyArray<AccommodationImage>;
+}): string[] {
+  if (!input.activeAccommodationId || input.galleryOwnerId !== input.activeAccommodationId) {
+    return [];
+  }
+  const paths: string[] = [];
+  for (const img of input.images) {
+    if (img.sourceType === 'storage' && img.accommodationId === input.activeAccommodationId) {
+      paths.push(img.storagePath);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Guards asynchronous signed-URL responses so late responses from a previous
+ * accommodation or closed/superseded modal view can never repopulate state.
+ */
+export function shouldApplySignedPreviewResult(input: {
+  requestOwnerId: string;
+  activeOwnerId: string | null;
+  requestGen: number;
+  activeGen: number;
+}): boolean {
+  return (
+    Boolean(input.activeOwnerId) &&
+    input.requestOwnerId === input.activeOwnerId &&
+    input.requestGen === input.activeGen
+  );
+}
+
+/**
+ * Only allow adding (upload or External URL) once the full gallery for the
+ * active accommodation has successfully loaded — prevents reporting success
+ * while the newly added item is hidden behind a loading/failed gallery view.
+ */
+export function canAddImageToGallery(input: {
+  activeAccommodationId: string | null;
+  galleryOwnerId: string | null;
+  loading: boolean;
+}): boolean {
+  return (
+    Boolean(input.activeAccommodationId) &&
+    !input.loading &&
+    input.galleryOwnerId === input.activeAccommodationId
+  );
+}
+
+/**
+ * Filters a batch of signed-preview paths down to only those for which the
+ * completing request is still the latest sequence issued for each path.
+ */
+export function filterCurrentSignedPreviewPaths(
+  paths: readonly string[],
+  requestSeqByPath: ReadonlyMap<string, number>,
+  latestSeqByPath: ReadonlyMap<string, number>
+): string[] {
+  return paths.filter(
+    (p) =>
+      requestSeqByPath.has(p) &&
+      latestSeqByPath.get(p) === requestSeqByPath.get(p)
+  );
+}
+
+/**
+ * Applies a current signed-preview result onto existing caches for ONLY the
+ * current paths, clearing any stale signing error on paths that succeeded.
+ */
+export function applyCurrentSignedPreviewUpdate(input: {
+  currentPaths: readonly string[];
+  freshEntries: Readonly<Record<string, SignedPreviewEntry>>;
+  prevPreviews: Readonly<Record<string, SignedPreviewEntry>>;
+  prevErrors: Readonly<Record<string, string>>;
+  errorMessage?: string;
+}): {
+  nextPreviews: Record<string, SignedPreviewEntry>;
+  nextErrors: Record<string, string>;
+} {
+  const nextPreviews: Record<string, SignedPreviewEntry> = { ...input.prevPreviews };
+  const nextErrors: Record<string, string> = { ...input.prevErrors };
+
+  for (const path of input.currentPaths) {
+    const fresh = input.freshEntries[path];
+    if (fresh && fresh.url) {
+      nextPreviews[path] = fresh;
+      delete nextErrors[path];
+    } else {
+      nextErrors[path] = input.errorMessage ?? 'Preview URL unavailable for this storage object.';
+    }
+  }
+
+  return { nextPreviews, nextErrors };
+}
+
+/**
+ * Normalizes an unexpected gallery-load rejection into an explicit failure result
+ * without swallowing the error or returning a partial/empty success.
+ */
+export async function loadGallerySafely<T>(
+  fetcher: () => Promise<AdminMutationResult<T[]>>
+): Promise<AdminMutationResult<T[]>> {
+  try {
+    const res = await fetcher();
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error?.trim() || 'Could not load gallery images.',
+      };
+    }
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : 'Could not load gallery images.',
+    };
+  }
+}
+
+/**
+ * Formats an upload failure result into an explicit user-facing message that
+ * accurately communicates queued cleanup or pending background reconciliation.
+ */
+export function formatUploadFailureMessage(result: {
+  error?: string;
+  cleanupQueued?: boolean;
+  reconciliationPending?: boolean;
+}): string {
+  const base = result.error?.trim() || 'Could not upload image.';
+  if (result.cleanupQueued) {
+    return `${base} Cleanup of the uploaded storage file has been queued.`;
+  }
+  if (result.reconciliationPending) {
+    return `${base} Background reconciliation is pending — please refresh the gallery before retrying.`;
+  }
+  return base;
+}
 const CANONICAL_STORAGE_PATH_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|avif)$/;
 const EXT_TO_MIME: Record<string, AccommodationImageMimeType> = {
