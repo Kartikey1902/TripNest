@@ -344,13 +344,39 @@ export interface Accommodation {
   updatedAt: string;
 }
 
-export interface AccommodationImage {
+export type AccommodationImageMimeType =
+  | 'image/jpeg'
+  | 'image/png'
+  | 'image/webp'
+  | 'image/avif';
+
+export type AccommodationImageExtension = 'jpg' | 'png' | 'webp' | 'avif';
+
+export interface AccommodationImageBase {
   id: string;
   accommodationId: string;
-  imageUrl: string;
   caption: string;
   sourceName: string;
   usageRights: string;
   displayOrder: number;
   createdAt: string;
+  updatedAt?: string;
 }
+
+export interface ExternalAccommodationImage extends AccommodationImageBase {
+  sourceType: 'url';
+  imageUrl: string;
+  storagePath: null;
+  mimeType: null;
+  fileSizeBytes: null;
+}
+
+export interface StorageAccommodationImage extends AccommodationImageBase {
+  sourceType: 'storage';
+  imageUrl: null;
+  storagePath: string;
+  mimeType: AccommodationImageMimeType;
+  fileSizeBytes: number;
+}
+
+export type AccommodationImage = ExternalAccommodationImage | StorageAccommodationImage;

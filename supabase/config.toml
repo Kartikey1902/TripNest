@@ -1,0 +1,15 @@
+# TripNest Supabase Edge Function gateway configuration (local declaration only;
+# NOT deployed or applied remotely).
+
+[functions.upload-accommodation-image]
+# Requires a valid caller Supabase Auth JWT at the gateway AND verifies the caller's
+# CMS role + accommodation eligibility server-side inside the function.
+verify_jwt = true
+
+[functions.process-storage-cleanup]
+# Invoked by a scheduler or staging API verifier using the custom secret header
+# `x-cleanup-worker-secret` (no user JWT). Gateway JWT verification MUST be disabled
+# when deploying this function (`--no-verify-jwt` or `verify_jwt = false`).
+# Inside the function, requests missing or failing the constant-time
+# `CLEANUP_WORKER_SECRET` check are strictly rejected with HTTP 401 (or 503 if unset).
+verify_jwt = false

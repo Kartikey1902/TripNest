@@ -1,10 +1,15 @@
 import type {
   Accommodation,
   AccommodationCategory,
+  AccommodationImage,
+  AccommodationImageExtension,
+  AccommodationImageMimeType,
   AccommodationPriceRange,
   AccommodationStatus,
+  ExternalAccommodationImage,
   PartnerStatus,
   PartnerType,
+  StorageAccommodationImage,
 } from './types';
 
 export const PARTNER_TYPES: ReadonlyArray<{ value: PartnerType; label: string }> = [
@@ -288,16 +293,17 @@ export function buildReorderedImages<
 }
 
 /**
- * Determines whether deleting `deletedImage` should clear the accommodation's cover_image_url.
- * Returns true only when the deleted image matches the active cover URL AND no other
- * remaining gallery row references the exact same URL.
+ * Determines whether deleting `deletedImageUrl` should clear the accommodation's cover_image_url.
+ * Returns true only when the deleted image has a non-empty URL matching the active cover URL
+ * AND no other remaining gallery row references the exact same URL.
+ * Always returns false for Storage-backed rows (imageUrl = null).
  */
 export function shouldClearCoverOnImageDelete(
   coverImageUrl: string | null | undefined,
-  deletedImageUrl: string,
-  remainingImageUrls: readonly string[]
+  deletedImageUrl: string | null | undefined,
+  remainingImageUrls: ReadonlyArray<string | null | undefined>
 ): boolean {
-  if (!coverImageUrl || coverImageUrl !== deletedImageUrl) return false;
+  if (!coverImageUrl || !deletedImageUrl || coverImageUrl !== deletedImageUrl) return false;
   return !remainingImageUrls.some((url) => url === deletedImageUrl);
 }
 
@@ -308,4 +314,298 @@ export function isAccommodationEligibleForPublic(
   acc: Pick<Accommodation, 'listingStatus' | 'isVerified' | 'isSampleData'>
 ): boolean {
   return acc.listingStatus === 'published' && acc.isVerified && !acc.isSampleData;
+}
+
+// ============================================================================
+// Phase C Batch 2C: Pure Accommodation Image File & Path Validators
+// (Zero browser or network APIs — usable in shared, web, Node, and Deno tests)
+// ============================================================================
+
+export const MAX_ACCOMMODATION_IMAGE_BYTES = 5_242_880; // 5 MiB exact (matches Batch 2B bucket & CHECK)
+
+export const ALLOWED_ACCOMMODATION_IMAGE_MIMES: readonly AccommodationImageMimeType[] = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+];
+
+export const ALLOWED_ACCOMMODATION_IMAGE_EXTS: readonly AccommodationImageExtension[] = [
+  'jpg',
+  'png',
+  'webp',
+  'avif',
+];
+
+export const CANONICAL_LOWER_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export const CANONICAL_ACCOMMODATION_STORAGE_PATH_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|avif)$/;
+
+const AVIF_BRANDS = new Set(['avif', 'avis']);
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+export interface DetectedImageSignature {
+  ext: AccommodationImageExtension;
+  mimeType: AccommodationImageMimeType;
+}
+
+export type ValidateAccommodationImageFileResult =
+  | {
+      ok: true;
+      ext: AccommodationImageExtension;
+      mimeType: AccommodationImageMimeType;
+      sizeBytes: number;
+    }
+  | { ok: false; error: string };
+
+export function isExternalAccommodationImage(
+  img: AccommodationImage
+): img is ExternalAccommodationImage {
+  return img.sourceType === 'url';
+}
+
+export function isStorageAccommodationImage(
+  img: AccommodationImage
+): img is StorageAccommodationImage {
+  return img.sourceType === 'storage';
+}
+
+export function isCanonicalLowerUuid(value: string): boolean {
+  return CANONICAL_LOWER_UUID_RE.test(value);
+}
+
+export function isCanonicalAccommodationStoragePath(value: string): boolean {
+  return CANONICAL_ACCOMMODATION_STORAGE_PATH_RE.test(value);
+}
+
+function readAsciiSlice(bytes: Uint8Array, start: number, length: number): string {
+  let out = '';
+  const end = Math.min(bytes.length, start + length);
+  for (let i = start; i < end; i++) {
+    out += String.fromCharCode(bytes[i]);
+  }
+  return out;
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+/**
+ * Pure byte-level SVG detector (checks leading BOM, whitespace, XML prolog, and
+ * XML/HTML comments within a bounded prefix). Rejects SVG even if renamed to .jpg/.png.
+ */
+export function looksLikeSvgBytes(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.length, 512);
+  if (sampleLen === 0) return false;
+
+  let start = 0;
+  // Skip UTF-8 BOM if present
+  if (
+    sampleLen >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    start = 3;
+  }
+
+  let prefix = readAsciiSlice(bytes, start, sampleLen - start).toLowerCase();
+
+  // Bounded strip of leading whitespace, <?xml ...?> prologs, and <!-- ... --> comments
+  for (let iter = 0; iter < 16; iter++) {
+    prefix = prefix.trimStart();
+    if (prefix.startsWith('<?')) {
+      const endProlog = prefix.indexOf('?>');
+      if (endProlog === -1) return false;
+      prefix = prefix.slice(endProlog + 2);
+      continue;
+    }
+    if (prefix.startsWith('<!--')) {
+      const endComment = prefix.indexOf('-->');
+      if (endComment === -1) return false;
+      prefix = prefix.slice(endComment + 3);
+      continue;
+    }
+    break;
+  }
+
+  if (prefix.startsWith('<svg')) {
+    const next = prefix[4];
+    return next === undefined || /[\s>/]/.test(next);
+  }
+  if (prefix.startsWith('<!doctype svg')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pure magic-byte detector for JPEG, PNG, WebP, and AVIF.
+ * For AVIF, validates the ISO BMFF `ftyp` box bounds strictly (rejecting zero/extended
+ * 64-bit box sizes, boxes exceeding the 5 MiB limit, truncated buffers where
+ * `boxSize > bytes.length`, and non-4-byte-aligned brand lists) before accepting
+ * `avif` / `avis` as either the major brand or any compatible brand in the full
+ * validated `ftyp` box.
+ */
+export function detectAccommodationImageSignature(
+  bytes: Uint8Array
+): DetectedImageSignature | null {
+  if (bytes.length === 0) return null;
+  if (looksLikeSvgBytes(bytes)) return null;
+
+  // JPEG: FF D8 FF
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: 'jpg', mimeType: 'image/jpeg' };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= PNG_SIGNATURE.length &&
+    PNG_SIGNATURE.every((b, idx) => bytes[idx] === b)
+  ) {
+    return { ext: 'png', mimeType: 'image/png' };
+  }
+
+  // WebP: RIFF????WEBP
+  if (
+    bytes.length >= 12 &&
+    readAsciiSlice(bytes, 0, 4) === 'RIFF' &&
+    readAsciiSlice(bytes, 8, 4) === 'WEBP'
+  ) {
+    return { ext: 'webp', mimeType: 'image/webp' };
+  }
+
+  // AVIF: bounded ISO BMFF `ftyp` box with `avif` or `avis` major/compatible brand
+  if (bytes.length >= 16 && readAsciiSlice(bytes, 4, 4) === 'ftyp') {
+    const boxSize = readUint32BE(bytes, 0);
+    // Reject boxSize 0 (to-EOF), 1 (64-bit largesize), < 16 (truncated header),
+    // > MAX_ACCOMMODATION_IMAGE_BYTES (exceeds 5 MiB limit),
+    // > bytes.length (truncated buffer), or unaligned brand list.
+    if (
+      boxSize < 16 ||
+      boxSize > MAX_ACCOMMODATION_IMAGE_BYTES ||
+      boxSize > bytes.length ||
+      (boxSize - 16) % 4 !== 0
+    ) {
+      return null;
+    }
+
+    const majorBrand = readAsciiSlice(bytes, 8, 4);
+    if (AVIF_BRANDS.has(majorBrand)) {
+      return { ext: 'avif', mimeType: 'image/avif' };
+    }
+
+    // Compatible brands start at byte 16; scan the entire validated ftyp box (<= bytes.length and <= 5 MiB).
+    for (let offset = 16; offset + 4 <= boxSize; offset += 4) {
+      const brand = readAsciiSlice(bytes, offset, 4);
+      if (AVIF_BRANDS.has(brand)) {
+        return { ext: 'avif', mimeType: 'image/avif' };
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
+ * Pure validator for accommodation image uploads (used both client-side for UX feedback
+ * and server-side in the Edge Function for authoritative enforcement).
+ *
+ * Rules:
+ * - Actual byte length (`bytes.byteLength`) is authoritative and must satisfy
+ *   `0 < bytes.byteLength <= 5,242,880` (5 MiB).
+ * - Rejects SVG by filename extension (.svg/.svgz), declared MIME, and content sniffing.
+ * - Empty declared MIME (`''`, null, undefined) is permitted when bytes prove a supported format.
+ * - Non-empty declared MIME must match the detected magic-byte format exactly.
+ */
+export function validateAccommodationImageFile(input: {
+  bytes: Uint8Array;
+  fileName?: string;
+  declaredMimeType?: string | null;
+}): ValidateAccommodationImageFileResult {
+  const actualSizeBytes = input.bytes.byteLength;
+  if (actualSizeBytes === 0) {
+    return { ok: false, error: 'Image file must be non-empty.' };
+  }
+  if (actualSizeBytes > MAX_ACCOMMODATION_IMAGE_BYTES) {
+    return {
+      ok: false,
+      error: `Image file exceeds the ${MAX_ACCOMMODATION_IMAGE_BYTES.toLocaleString('en-US')} byte (5 MiB) limit.`,
+    };
+  }
+
+  const trimmedName = (input.fileName ?? '').trim().toLowerCase();
+  if (trimmedName.endsWith('.svg') || trimmedName.endsWith('.svgz')) {
+    return { ok: false, error: 'SVG images are not allowed.' };
+  }
+
+  const normalizedMime = (input.declaredMimeType ?? '').trim().toLowerCase();
+  if (normalizedMime && (normalizedMime === 'image/svg+xml' || normalizedMime.includes('svg'))) {
+    return { ok: false, error: 'SVG images are not allowed.' };
+  }
+  if (
+    normalizedMime &&
+    !(ALLOWED_ACCOMMODATION_IMAGE_MIMES as readonly string[]).includes(normalizedMime)
+  ) {
+    return {
+      ok: false,
+      error: `Unsupported image type "${normalizedMime}". Allowed: JPEG, PNG, WebP, AVIF.`,
+    };
+  }
+
+  if (looksLikeSvgBytes(input.bytes)) {
+    return { ok: false, error: 'SVG content is not allowed, even if renamed.' };
+  }
+
+  const detected = detectAccommodationImageSignature(input.bytes);
+  if (!detected) {
+    return {
+      ok: false,
+      error: 'Unsupported or invalid image signature. Allowed formats: JPEG, PNG, WebP, AVIF.',
+    };
+  }
+
+  if (normalizedMime && normalizedMime !== detected.mimeType) {
+    return {
+      ok: false,
+      error: `Declared MIME type (${normalizedMime}) does not match actual image signature (${detected.mimeType}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    ext: detected.ext,
+    mimeType: detected.mimeType,
+    sizeBytes: actualSizeBytes,
+  };
+}
+
+/**
+ * Builds a canonical lowercase `<accommodation_uuid>/<object_uuid>.<ext>` Storage path
+ * matching the Batch 2B database CHECK constraint regex.
+ */
+export function buildAccommodationStoragePath(
+  accommodationId: string,
+  objectId: string,
+  ext: AccommodationImageExtension
+): { ok: true; path: string } | { ok: false; error: string } {
+  if (!isCanonicalLowerUuid(accommodationId)) {
+    return { ok: false, error: 'Accommodation ID must be a canonical lowercase UUID.' };
+  }
+  if (!isCanonicalLowerUuid(objectId)) {
+    return { ok: false, error: 'Object ID must be a canonical lowercase UUID.' };
+  }
+  if (!(ALLOWED_ACCOMMODATION_IMAGE_EXTS as readonly string[]).includes(ext)) {
+    return { ok: false, error: `Unsupported image extension "${ext}".` };
+  }
+  return { ok: true, path: `${accommodationId}/${objectId}.${ext}` };
 }

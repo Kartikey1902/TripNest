@@ -30,6 +30,16 @@ declare
   v_is_admin_default text;
   v_is_super_default text;
 begin
+  -- Rerun guard: refuse to run Batch 2B after Batch 2C (C3) has been applied,
+  -- because Batch 2B would recreate direct authenticated Storage INSERT/DELETE policies.
+  if to_regclass('public.storage_upload_intents') is not null
+     or to_regclass('public.storage_cleanup_queue') is not null
+  then
+    raise exception
+      'ABORTING Batch 2B migration: Batch 2C (C3) upload/cleanup objects already exist. '
+      'Rerunning Batch 2B would restore direct authenticated Storage INSERT/DELETE policies.';
+  end if;
+
   if to_regclass('public.accommodations') is null
      or to_regclass('public.accommodation_images') is null
      or to_regclass('public.admin_audit_logs') is null

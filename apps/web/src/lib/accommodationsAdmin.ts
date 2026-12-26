@@ -1,5 +1,6 @@
 import {
   isValidImagePathOrUrl,
+  validateAccommodationImageFile,
   validateAccommodationImageMetadata,
   validateDisplayOrder,
   type Accommodation,
@@ -13,6 +14,15 @@ import {
   type PartnerType,
 } from '@tripnest/shared';
 import { getSupabaseClient, isSupabaseConfigured } from '@/lib/supabase';
+import {
+  DEFAULT_SIGNED_URL_TTL_SECONDS,
+  createAccommodationImageSignedUrlsCore,
+  deleteAccommodationImageCore,
+  mapAccommodationImageRowStrict,
+  queueManualOrphanStorageCleanupCore,
+  uploadAccommodationImageCore,
+  type UploadImageResult,
+} from '@/lib/accommodationImagesServiceCore';
 
 // Note: Transactional audit logging for public.partners, public.accommodations,
 // and public.accommodation_images is enforced by PostgreSQL AFTER triggers
@@ -81,16 +91,7 @@ function mapAccommodationRow(row: Record<string, unknown>): Accommodation {
 }
 
 function mapAccommodationImageRow(row: Record<string, unknown>): AccommodationImage {
-  return {
-    id: String(row.id),
-    accommodationId: String(row.accommodation_id),
-    imageUrl: String(row.image_url),
-    caption: String(row.caption ?? ''),
-    sourceName: String(row.source_name ?? ''),
-    usageRights: String(row.usage_rights ?? ''),
-    displayOrder: Number(row.display_order ?? 0),
-    createdAt: String(row.created_at),
-  };
+  return mapAccommodationImageRowStrict(row);
 }
 
 function getClientOrError() {
@@ -323,10 +324,17 @@ export async function fetchAccommodationImages(
     .order('created_at', { ascending: true })
     .order('id', { ascending: true });
   if (error) return { ok: false, error: error.message };
-  return {
-    ok: true,
-    data: (data ?? []).map((r) => mapAccommodationImageRow(r as Record<string, unknown>)),
-  };
+  try {
+    return {
+      ok: true,
+      data: (data ?? []).map((r) => mapAccommodationImageRow(r as Record<string, unknown>)),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid accommodation image row returned.',
+    };
+  }
 }
 
 export async function addAccommodationImage(input: {
@@ -365,7 +373,14 @@ export async function addAccommodationImage(input: {
   if (error || !data) {
     return { ok: false, error: error?.message ?? 'Could not add accommodation image.' };
   }
-  return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+  try {
+    return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid accommodation image row returned.',
+    };
+  }
 }
 
 export async function updateAccommodationImage(input: {
@@ -402,7 +417,14 @@ export async function updateAccommodationImage(input: {
   if (!data) {
     return { ok: false, error: 'Image was not updated (permission denied or record not found).' };
   }
-  return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+  try {
+    return { ok: true, data: mapAccommodationImageRow(data as Record<string, unknown>) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Invalid accommodation image row returned.',
+    };
+  }
 }
 
 export async function reorderAccommodationImages(
@@ -474,19 +496,88 @@ export async function reorderAccommodationImages(
   return { ok: true, data: { succeededIds, failed } };
 }
 
-export async function deleteAccommodationImage(id: string): Promise<AdminMutationResult> {
+export async function deleteAccommodationImage(
+  id: string
+): Promise<AdminMutationResult<{ cleanupQueued: boolean }>> {
   const { client, error: cfgErr } = getClientOrError();
   if (!client) return { ok: false, error: cfgErr ?? undefined };
-  const { data, error } = await client
-    .from('accommodation_images')
-    .delete()
-    .eq('id', id)
-    .select('id');
-  if (error) return { ok: false, error: error.message };
-  if (!data || data.length === 0) {
-    return { ok: false, error: 'Image was not deleted (permission denied or record not found).' };
+  return deleteAccommodationImageCore(id, async (imageId) => {
+    const { data, error } = await client
+      .from('accommodation_images')
+      .delete()
+      .eq('id', imageId)
+      .select('id, storage_path');
+    return {
+      data: (data as Array<{ id: string; storage_path?: string | null }> | null) ?? null,
+      error: error ? { message: error.message } : null,
+    };
+  });
+}
+
+export async function uploadAccommodationImage(input: {
+  accommodationId: string;
+  file: File;
+  caption: string;
+  sourceName: string;
+  usageRights: string;
+  displayOrder: number;
+}): Promise<
+  AdminMutationResult<UploadImageResult> & {
+    cleanupQueued?: boolean;
+    reconciliationPending?: boolean;
   }
-  return { ok: true };
+> {
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+  const baseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim().replace(/\/+$/, '');
+  if (!baseUrl) {
+    return { ok: false, error: 'Supabase URL is not configured.' };
+  }
+
+  return uploadAccommodationImageCore(input, {
+    edgeFunctionUrl: `${baseUrl}/functions/v1/upload-accommodation-image`,
+    getAccessToken: async () => {
+      const { data } = await client.auth.getSession();
+      return data.session?.access_token ?? null;
+    },
+    validateFileBytes: (fileInput) => validateAccommodationImageFile(fileInput),
+    validateMetadata: (metaInput) => validateAccommodationImageMetadata(metaInput),
+  });
+}
+
+export async function createAccommodationImageSignedUrls(
+  storagePaths: readonly string[],
+  ttlSeconds: number = DEFAULT_SIGNED_URL_TTL_SECONDS
+): Promise<AdminMutationResult<Record<string, string>>> {
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+  return createAccommodationImageSignedUrlsCore(
+    storagePaths,
+    async (bucketId, paths, ttl) => {
+      const { data, error } = await client.storage
+        .from(bucketId)
+        .createSignedUrls(paths, ttl);
+      return {
+        data: (data ?? null) as Array<{ path: string | null; signedUrl: string | null; error?: string | null }> | null,
+        error: error ? { message: error.message } : null,
+      };
+    },
+    ttlSeconds
+  );
+}
+
+export async function queueManualOrphanStorageCleanup(
+  storagePath: string
+): Promise<AdminMutationResult<{ queueId: string; storagePath: string }>> {
+  const { client, error: cfgErr } = getClientOrError();
+  if (!client) return { ok: false, error: cfgErr ?? undefined };
+  return queueManualOrphanStorageCleanupCore(storagePath, async (fnName, args) => {
+    const { data, error } = await client.rpc(fnName, args);
+    return {
+      data,
+      error: error ? { message: error.message } : null,
+    };
+  });
 }
 
 export async function setAccommodationCoverImage(

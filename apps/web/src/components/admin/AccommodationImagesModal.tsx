@@ -337,6 +337,10 @@ export function AccommodationImagesModal({
   const handleSetCover = async (img: AccommodationImage) => {
     setErrorMsg(null);
     setSuccessMsg(null);
+    if (!img.imageUrl) {
+      setErrorMsg('Managed storage uploads cannot be set as a URL cover until Phase 2C-3/D.');
+      return;
+    }
     const gen = viewGenRef.current;
     const activeStayId = accommodation.id;
     const activeStayName = accommodation.name;
@@ -445,8 +449,11 @@ export function AccommodationImagesModal({
       }
 
       if (!isViewActive(gen)) return;
-      setSuccessMsg('Removed image from gallery.');
-      onNotify(`Deleted image from "${activeStayName}".`, 'success');
+      const queuedNote = delRes.data?.cleanupQueued
+        ? ' Storage cleanup has been queued.'
+        : '';
+      setSuccessMsg(`Removed image from gallery.${queuedNote}`);
+      onNotify(`Deleted image from "${activeStayName}".${queuedNote}`, 'success');
     } finally {
       if (isViewActive(gen)) {
         setBusyId(null);
@@ -589,7 +596,11 @@ export function AccommodationImagesModal({
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
               {orderedImages.map((img, idx) => {
-                const isCover = accommodation.coverImageUrl === img.imageUrl;
+                const isCover = Boolean(
+                  accommodation.coverImageUrl &&
+                    img.imageUrl &&
+                    accommodation.coverImageUrl === img.imageUrl
+                );
                 const isBroken = brokenImageIds.has(img.id);
                 const isEditingThis = editingId === img.id;
 
@@ -599,7 +610,17 @@ export function AccommodationImagesModal({
                     className="overflow-hidden rounded-2xl border border-line bg-white shadow-sm"
                   >
                     <div className="relative aspect-[16/10] bg-sage">
-                      {isBroken ? (
+                      {!img.imageUrl ? (
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center text-ink-muted">
+                          <ImageOff className="h-6 w-6" />
+                          <span className="text-[11px] font-semibold">
+                            Private storage image (signed preview in Phase 2C-3)
+                          </span>
+                          <span className="max-w-full truncate font-mono text-[10px]">
+                            {img.storagePath}
+                          </span>
+                        </div>
+                      ) : isBroken ? (
                         <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center text-ink-muted">
                           <ImageOff className="h-6 w-6" />
                           <span className="text-[11px] font-semibold">Image failed to load</span>
@@ -715,8 +736,13 @@ export function AccommodationImagesModal({
                               <div className="inline-flex items-center gap-1">
                                 <button
                                   type="button"
-                                  disabled={isCover || isBusyAny}
+                                  disabled={isCover || isBusyAny || !img.imageUrl}
                                   onClick={() => void handleSetCover(img)}
+                                  title={
+                                    !img.imageUrl
+                                      ? 'Managed storage cover selection arrives in Phase 2C-3/D'
+                                      : undefined
+                                  }
                                   className="inline-flex items-center gap-1 rounded-lg border border-line bg-white px-2 py-1 text-[11px] font-semibold text-forest hover:bg-sage disabled:opacity-50"
                                 >
                                   <Star className="h-3 w-3 text-amber" />
