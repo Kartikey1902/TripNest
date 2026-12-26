@@ -22,16 +22,15 @@
 --      only — they do NOT verify actual file contents or magic bytes.
 -- ============================================================================
 
-CREATE TEMP TABLE IF NOT EXISTS phasec2_results (
+DROP TABLE IF EXISTS pg_temp.phasec2_results;
+CREATE TEMP TABLE phasec2_results (
   id serial PRIMARY KEY,
   role_tested text NOT NULL,
   check_name text NOT NULL,
   expected text NOT NULL,
   actual text NOT NULL,
-  status text NOT NULL CHECK (status IN ('PASS', 'FAIL'))
+  status text NOT NULL CHECK (status IN ('PASS', 'FAIL', 'SKIP'))
 );
-
-TRUNCATE phasec2_results RESTART IDENTITY;
 
 DO $$
 DECLARE
@@ -77,9 +76,11 @@ DECLARE
   v_ts2 timestamptz;
 
   v_pol record;
-  v_clauses text[];
-  v_clause text;
-  v_match text[];
+  v_exp_pol record;
+  v_pol_diff text[];
+  v_temp_schema text;
+  v_ref_pol_cnt int;
+  v_ours_total_cnt int;
   v_bad text[] := '{}'::text[];
   v_ref_oid oid;
   v_probe_oid oid;
@@ -94,6 +95,7 @@ DECLARE
   v_neg_reason text;
   v_neg_ok boolean;
   v_fail_cnt int := 0;
+  v_skip_cnt int := 0;
   v_failed_summary text;
 BEGIN
   -- 0A. Validate 3 distinct REAL accounts exist with exact expected roles
@@ -191,58 +193,150 @@ BEGIN
     's',CASE WHEN v_cnt = 1 THEN 'PASS' ELSE 'FAIL' END
   ));
 
-  -- 2. Fail-closed Storage policy catalog & helper privilege checks
+  -- 2. Fail-closed Storage policy allowlist & helper privilege checks
+  --    (matches migration section 4B exactly via pg_temp._c2_policy_ref)
+  SELECT count(*) INTO v_ours_total_cnt
+  FROM pg_policies
+  WHERE schemaname = 'storage' AND tablename = 'objects'
+    AND policyname IN (
+      'storage_acc_images_select',
+      'storage_acc_images_insert_cms',
+      'storage_acc_images_delete_cms'
+    );
+
   SELECT count(*) INTO v_cnt FROM pg_policies
   WHERE schemaname = 'storage' AND tablename = 'objects'
     AND (
-      (policyname = 'storage_acc_images_select'     AND cmd = 'SELECT' AND roles = array['authenticated'::name])
-      OR (policyname = 'storage_acc_images_insert_cms' AND cmd = 'INSERT' AND roles = array['authenticated'::name])
-      OR (policyname = 'storage_acc_images_delete_cms' AND cmd = 'DELETE' AND roles = array['authenticated'::name])
+      (policyname = 'storage_acc_images_select'
+        AND cmd = 'SELECT'
+        AND permissive = 'PERMISSIVE'
+        AND roles = array['authenticated'::name])
+      OR (policyname = 'storage_acc_images_insert_cms'
+        AND cmd = 'INSERT'
+        AND permissive = 'PERMISSIVE'
+        AND roles = array['authenticated'::name])
+      OR (policyname = 'storage_acc_images_delete_cms'
+        AND cmd = 'DELETE'
+        AND permissive = 'PERMISSIVE'
+        AND roles = array['authenticated'::name])
     );
+  v_bool := (v_ours_total_cnt = 3 AND v_cnt = 3);
   v_res := v_res || jsonb_build_array(jsonb_build_object(
-    'r','CATALOG','c','3 exact Batch 2B policies present (authenticated only)','e','3','a',v_cnt::text,
-    's',CASE WHEN v_cnt = 3 THEN 'PASS' ELSE 'FAIL' END
+    'r','CATALOG','c','3 exact PERMISSIVE Batch 2B policies present (authenticated only)',
+    'e','total=3, exact=3','a',format('total=%s, exact=%s', v_ours_total_cnt, v_cnt),
+    's',CASE WHEN v_bool THEN 'PASS' ELSE 'FAIL' END
   ));
 
-  FOR v_pol IN
-    SELECT policyname, cmd, roles, qual, with_check
-    FROM pg_policies
-    WHERE schemaname = 'storage'
-      AND tablename = 'objects'
-      AND permissive = 'PERMISSIVE'
-      AND policyname NOT IN (
-        'storage_acc_images_select',
-        'storage_acc_images_insert_cms',
-        'storage_acc_images_delete_cms'
-      )
-    ORDER BY policyname
-  LOOP
-    v_clauses := CASE v_pol.cmd
-      WHEN 'SELECT' THEN array[v_pol.qual]
-      WHEN 'DELETE' THEN array[v_pol.qual]
-      WHEN 'INSERT' THEN array[v_pol.with_check]
-      ELSE array[v_pol.qual, coalesce(v_pol.with_check, v_pol.qual)]
-    END;
+  BEGIN
+    IF to_regprocedure('auth.uid()') IS NULL
+       OR to_regprocedure('storage.foldername(text)') IS NULL
+    THEN
+      RAISE EXCEPTION 'Required functions auth.uid() or storage.foldername(text) are missing.';
+    END IF;
 
-    FOREACH v_clause IN ARRAY v_clauses LOOP
-      IF v_clause IS NULL THEN
-        v_bad := array_append(v_bad, v_pol.policyname || ' (null clause)');
-      ELSIF lower(v_clause) LIKE '%accommodation-images%' THEN
-        v_bad := array_append(v_bad, v_pol.policyname || ' (refs accommodation-images)');
-      ELSIF v_clause ~* '\y(or|not)\y' OR v_clause ~* '(<>|!=|\many\s*\(|\min\s*\()' THEN
-        v_bad := array_append(v_bad, v_pol.policyname || ' (broad/ambiguous)');
+    DROP TABLE IF EXISTS pg_temp._c2_policy_ref;
+    CREATE TEMP TABLE _c2_policy_ref (
+      bucket_id text,
+      name text
+    ) ON COMMIT DROP;
+
+    CREATE POLICY "storage_dest_images_read" ON pg_temp._c2_policy_ref
+      FOR SELECT USING (bucket_id = 'destination-images');
+
+    CREATE POLICY "storage_dest_images_write_admin" ON pg_temp._c2_policy_ref
+      FOR ALL USING (bucket_id = 'destination-images' AND public.is_admin())
+      WITH CHECK (bucket_id = 'destination-images' AND public.is_admin());
+
+    CREATE POLICY "storage_profile_images_own" ON pg_temp._c2_policy_ref
+      FOR ALL USING (
+        bucket_id = 'profile-images' AND auth.uid()::text = (storage.foldername(name))[1]
+      ) WITH CHECK (
+        bucket_id = 'profile-images' AND auth.uid()::text = (storage.foldername(name))[1]
+      );
+
+    SELECT nspname INTO v_temp_schema
+    FROM pg_namespace
+    WHERE oid = pg_my_temp_schema();
+
+    SELECT count(*) INTO v_ref_pol_cnt
+    FROM pg_policies
+    WHERE schemaname = v_temp_schema
+      AND tablename = '_c2_policy_ref';
+
+    IF v_temp_schema IS NULL OR v_ref_pol_cnt <> 3 THEN
+      RAISE EXCEPTION 'Could not load 3 reference policies from pg_temp._c2_policy_ref (schema=%, count=%).',
+        coalesce(v_temp_schema, '<null>'), coalesce(v_ref_pol_cnt, -1);
+    END IF;
+
+    FOR v_pol IN
+      SELECT policyname, cmd, permissive, roles, qual, with_check
+      FROM pg_policies
+      WHERE schemaname = 'storage'
+        AND tablename = 'objects'
+        AND permissive = 'PERMISSIVE'
+        AND policyname NOT IN (
+          'storage_acc_images_select',
+          'storage_acc_images_insert_cms',
+          'storage_acc_images_delete_cms'
+        )
+      ORDER BY policyname
+    LOOP
+      SELECT policyname, cmd, permissive, roles, qual, with_check
+        INTO v_exp_pol
+      FROM pg_policies
+      WHERE schemaname = v_temp_schema
+        AND tablename = '_c2_policy_ref'
+        AND policyname = v_pol.policyname;
+
+      IF NOT FOUND THEN
+        v_bad := array_append(v_bad, v_pol.policyname || ' (unrecognized permissive policy)');
       ELSE
-        v_match := regexp_match(v_clause, '^\(*\s*bucket_id\s*=\s*''([^'']+)''(::text)?');
-        IF v_match IS NULL OR v_match[1] = 'accommodation-images' THEN
-          v_bad := array_append(v_bad, v_pol.policyname || ' (no safe other-bucket anchor)');
+        v_pol_diff := '{}'::text[];
+        IF v_pol.cmd IS DISTINCT FROM v_exp_pol.cmd THEN
+          v_pol_diff := array_append(v_pol_diff, format('cmd=%s expected=%s', v_pol.cmd, v_exp_pol.cmd));
+        END IF;
+        IF v_pol.permissive IS DISTINCT FROM v_exp_pol.permissive THEN
+          v_pol_diff := array_append(v_pol_diff, format('permissive=%s expected=%s', v_pol.permissive, v_exp_pol.permissive));
+        END IF;
+        IF v_pol.roles IS DISTINCT FROM v_exp_pol.roles THEN
+          v_pol_diff := array_append(v_pol_diff, format('roles=%s expected=%s', v_pol.roles, v_exp_pol.roles));
+        END IF;
+        IF v_pol.qual IS DISTINCT FROM v_exp_pol.qual THEN
+          v_pol_diff := array_append(v_pol_diff, 'qual mismatch');
+        END IF;
+        IF v_pol.with_check IS DISTINCT FROM v_exp_pol.with_check THEN
+          v_pol_diff := array_append(v_pol_diff, 'with_check mismatch');
+        END IF;
+
+        IF cardinality(v_pol_diff) > 0 THEN
+          v_bad := array_append(v_bad, v_pol.policyname || ' (' || array_to_string(v_pol_diff, '; ') || ')');
         END IF;
       END IF;
     END LOOP;
-  END LOOP;
+
+    v_res := v_res || jsonb_build_array(jsonb_build_object(
+      'r','CATALOG','c','All other PERMISSIVE storage.objects policies match exact allowlist','e','none flagged',
+      'a',CASE WHEN cardinality(v_bad) = 0 THEN 'none flagged' ELSE array_to_string(v_bad, ', ') END,
+      's',CASE WHEN cardinality(v_bad) = 0 THEN 'PASS' ELSE 'FAIL' END
+    ));
+
+    DROP TABLE IF EXISTS pg_temp._c2_policy_ref;
+
+    RAISE EXCEPTION USING ERRCODE = 'P0099';
+  EXCEPTION
+    WHEN SQLSTATE 'P0099' THEN
+      NULL;
+    WHEN OTHERS THEN
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','ERROR','c','Policy allowlist verification failed (rolled back)','e','none','a',SQLSTATE || ': ' || SQLERRM,'s','FAIL'
+      ));
+  END;
+
+  v_bool := (to_regclass('pg_temp._c2_policy_ref') IS NULL);
   v_res := v_res || jsonb_build_array(jsonb_build_object(
-    'r','CATALOG','c','All other PERMISSIVE storage.objects policies safely scoped','e','none flagged',
-    'a',CASE WHEN cardinality(v_bad) = 0 THEN 'none flagged' ELSE array_to_string(v_bad, ', ') END,
-    's',CASE WHEN cardinality(v_bad) = 0 THEN 'PASS' ELSE 'FAIL' END
+    'r','CLEANUP','c','Temporary policy reference table removed','e','absent',
+    'a',CASE WHEN v_bool THEN 'absent' ELSE 'temp table still present' END,
+    's',CASE WHEN v_bool THEN 'PASS' ELSE 'FAIL' END
   ));
 
   v_bool := has_function_privilege('authenticated', 'public.try_parse_uuid(text)', 'EXECUTE')
@@ -558,8 +652,8 @@ BEGIN
     ));
 
     INSERT INTO public.accommodation_images (
-      accommodation_id, image_url, storage_path, mime_type, file_size_bytes, caption, source_name, usage_rights, display_order
-    ) VALUES (v_draft, NULL, v_obj_draft_name, 'image/png', 1024, 'Storage PNG', 'Owner', 'Authorized', 0)
+      accommodation_id, image_url, storage_path, mime_type, file_size_bytes, caption, source_name, usage_rights, display_order, updated_at
+    ) VALUES (v_draft, NULL, v_obj_draft_name, 'image/png', 1024, 'Storage PNG', 'Owner', 'Authorized', 0, '2000-01-01T00:00:00Z'::timestamptz)
     RETURNING id, updated_at INTO v_img_storage_id, v_ts1;
     v_res := v_res || jsonb_build_array(jsonb_build_object(
       'r','CHECK','c','Valid Storage-only row inserted','e','inserted','a',CASE WHEN v_img_storage_id IS NOT NULL THEN 'inserted' ELSE 'null' END,
@@ -576,6 +670,8 @@ BEGIN
     ));
 
     -- Update Storage metadata to verify updated_at trigger + audit changed_fields/changes old/new values
+    -- (baseline updated_at was seeded to 2000-01-01T00:00:00Z on INSERT because trg_accommodation_images_updated_at
+    --  is BEFORE UPDATE and would overwrite a separate baseline UPDATE; strict > proves the trigger fired)
     UPDATE public.accommodation_images
        SET caption = 'Storage JPG Updated',
            storage_path = v_obj_draft_name2,
@@ -583,9 +679,14 @@ BEGIN
            file_size_bytes = 2048
      WHERE id = v_img_storage_id;
     SELECT updated_at INTO v_ts2 FROM public.accommodation_images WHERE id = v_img_storage_id;
+    v_bool := (v_ts1 = '2000-01-01T00:00:00Z'::timestamptz)
+              AND (v_ts2 IS NOT NULL)
+              AND (v_ts2 > v_ts1);
     v_res := v_res || jsonb_build_array(jsonb_build_object(
-      'r','TRIGGER','c','updated_at populated on UPDATE','e','non-null >= initial','a',CASE WHEN v_ts2 IS NOT NULL AND v_ts2 >= v_ts1 THEN 'ok' ELSE 'invalid' END,
-      's',CASE WHEN v_ts2 IS NOT NULL AND v_ts2 >= v_ts1 THEN 'PASS' ELSE 'FAIL' END
+      'r','TRIGGER','c','updated_at advances on UPDATE (proves trigger fired)',
+      'e','> 2000-01-01T00:00:00Z',
+      'a',CASE WHEN v_bool THEN 'advanced strictly past baseline' ELSE format('baseline=%s, after=%s', coalesce(v_ts1::text,'NULL'), coalesce(v_ts2::text,'NULL')) END,
+      's',CASE WHEN v_bool THEN 'PASS' ELSE 'FAIL' END
     ));
 
     -- 4B. Table constraint negative tests (exact constraint names)
@@ -616,22 +717,33 @@ BEGIN
       v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','cross-accommodation folder rejected','e','chk_accommodation_images_storage_folder_match','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_folder_match' THEN 'PASS' ELSE 'FAIL' END));
     END;
 
+    -- Note: PostgreSQL evaluates multiple CHECK constraints alphabetically:
+    --   mime_ext_match -> storage_folder_match -> storage_path_format
     BEGIN
       INSERT INTO public.accommodation_images (accommodation_id, image_url, storage_path, mime_type, file_size_bytes, source_name, usage_rights)
       VALUES (v_draft, NULL, v_draft::text || '/00000000-0000-0000-0000-00000000d098.svg', 'image/jpeg', 500, 'Test', 'Test');
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','.svg storage_path rejected','e','chk_accommodation_images_storage_path_format','a','allowed','s','FAIL'));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','.svg storage_path rejected','e','chk_accommodation_images_mime_ext_match','a','allowed','s','FAIL'));
     EXCEPTION WHEN check_violation THEN
       GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','.svg storage_path rejected','e','chk_accommodation_images_storage_path_format','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_path_format' THEN 'PASS' ELSE 'FAIL' END));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','.svg storage_path rejected','e','chk_accommodation_images_mime_ext_match','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_mime_ext_match' THEN 'PASS' ELSE 'FAIL' END));
     END;
 
     BEGIN
       INSERT INTO public.accommodation_images (accommodation_id, image_url, storage_path, mime_type, file_size_bytes, source_name, usage_rights)
       VALUES (v_draft, NULL, upper(v_draft::text) || '/00000000-0000-0000-0000-00000000d094.jpg', 'image/jpeg', 500, 'Test', 'Test');
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID storage_path rejected','e','chk_accommodation_images_storage_path_format','a','allowed','s','FAIL'));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID folder rejected','e','chk_accommodation_images_storage_folder_match','a','allowed','s','FAIL'));
     EXCEPTION WHEN check_violation THEN
       GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID storage_path rejected','e','chk_accommodation_images_storage_path_format','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_path_format' THEN 'PASS' ELSE 'FAIL' END));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID folder rejected','e','chk_accommodation_images_storage_folder_match','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_folder_match' THEN 'PASS' ELSE 'FAIL' END));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodation_images (accommodation_id, image_url, storage_path, mime_type, file_size_bytes, source_name, usage_rights)
+      VALUES (v_draft, NULL, v_draft::text || '/' || upper('00000000-0000-0000-0000-00000000d094') || '.jpg', 'image/jpeg', 500, 'Test', 'Test');
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID filename rejected (valid folder)','e','chk_accommodation_images_storage_path_format','a','allowed','s','FAIL'));
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','uppercase UUID filename rejected (valid folder)','e','chk_accommodation_images_storage_path_format','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_path_format' THEN 'PASS' ELSE 'FAIL' END));
     END;
 
     BEGIN
@@ -646,10 +758,19 @@ BEGIN
     BEGIN
       INSERT INTO public.accommodation_images (accommodation_id, image_url, storage_path, mime_type, file_size_bytes, source_name, usage_rights)
       VALUES (v_draft, NULL, 'not-a-uuid/00000000-0000-0000-0000-00000000d093.jpg', 'image/jpeg', 500, 'Test', 'Test');
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID storage_path rejected','e','chk_accommodation_images_storage_path_format','a','allowed','s','FAIL'));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID folder rejected','e','chk_accommodation_images_storage_folder_match','a','allowed','s','FAIL'));
     EXCEPTION WHEN check_violation THEN
       GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID storage_path rejected','e','chk_accommodation_images_storage_path_format','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_path_format' THEN 'PASS' ELSE 'FAIL' END));
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID folder rejected','e','chk_accommodation_images_storage_folder_match','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_folder_match' THEN 'PASS' ELSE 'FAIL' END));
+    END;
+
+    BEGIN
+      INSERT INTO public.accommodation_images (accommodation_id, image_url, storage_path, mime_type, file_size_bytes, source_name, usage_rights)
+      VALUES (v_draft, NULL, v_draft::text || '/not-a-uuid.jpg', 'image/jpeg', 500, 'Test', 'Test');
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID filename rejected (valid folder)','e','chk_accommodation_images_storage_path_format','a','allowed','s','FAIL'));
+    EXCEPTION WHEN check_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','CHECK','c','malformed UUID filename rejected (valid folder)','e','chk_accommodation_images_storage_path_format','a',coalesce(v_constraint,'unknown'),'s',CASE WHEN v_constraint = 'chk_accommodation_images_storage_path_format' THEN 'PASS' ELSE 'FAIL' END));
     END;
 
     BEGIN
@@ -811,7 +932,11 @@ BEGIN
       GET DIAGNOSTICS v_cnt = ROW_COUNT;
       v_res := v_res || jsonb_build_array(jsonb_build_object('r','ANON','c','storage DELETE denied/0 rows','e','0 or 42501','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
     EXCEPTION WHEN insufficient_privilege THEN
-      v_res := v_res || jsonb_build_array(jsonb_build_object('r','ANON','c','storage DELETE denied/0 rows','e','0 or 42501','a','42501 blocked','s','PASS'));
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','ANON','c','storage DELETE denied/0 rows','e','0 or RLS 42501','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','ANON','c','storage DELETE denied/0 rows','e','0 or RLS 42501','a','42501 blocked: ' || SQLERRM,'s','PASS'));
+      END IF;
     END;
 
     -- 4F. storage.objects RLS tests — NORMAL USER (zero access even on published stay)
@@ -828,9 +953,17 @@ BEGIN
       v_res := v_res || jsonb_build_array(jsonb_build_object('r','USER','c','storage INSERT blocked','e','42501 blocked','a','42501 blocked','s','PASS'));
     END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_pub_name;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','USER','c','storage DELETE blocked (0 rows)','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_pub_name;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','USER','c','storage DELETE blocked (0 rows)','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','USER','c','storage DELETE blocked (0 rows)','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','USER','c','storage DELETE blocked (0 rows)','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
     -- 4G. storage.objects RLS tests — EDITOR
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_editor::text, 'role', 'authenticated')::text, true);
@@ -892,41 +1025,101 @@ BEGIN
       v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage INSERT malformed folder blocked','e','42501 blocked','a','42501 blocked','s','PASS'));
     END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_pub_name;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE published object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_pub_name;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE published object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE published object blocked','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE published object blocked','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_sample_name;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE sample object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_sample_name;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE sample object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE sample object blocked','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE sample object blocked','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_orphan_name;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE orphan object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_orphan_name;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE orphan object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE orphan object blocked','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE orphan object blocked','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_draft_nested;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE nested draft object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_draft_nested;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE nested draft object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE nested draft object blocked','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE nested draft object blocked','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_draft_bad;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE malformed draft object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_draft_bad;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE malformed draft object blocked','e','0 rows','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE malformed draft object blocked','e','0 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE malformed draft object blocked','e','0 rows','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
-    DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_ed_draft;
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE own canonical draft object allowed','e','1 row','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 1 THEN 'PASS' ELSE 'FAIL' END));
+    BEGIN
+      DELETE FROM storage.objects WHERE bucket_id = 'accommodation-images' AND name = v_obj_ed_draft;
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE own canonical draft object allowed','e','1 row','a',v_cnt::text || ' rows','s',CASE WHEN v_cnt = 1 THEN 'PASS' ELSE 'FAIL' END));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE own canonical draft object allowed','e','1 row','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object('r','EDITOR','c','storage DELETE own canonical draft object allowed','e','1 row','a','42501: ' || SQLERRM,'s','FAIL'));
+      END IF;
+    END;
 
     -- 4H. SUPER-ADMIN cleanup DELETE on nested/malformed + delete audit + recursive PII check
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin::text, 'role', 'authenticated')::text, true);
 
-    DELETE FROM storage.objects
-    WHERE bucket_id = 'accommodation-images'
-      AND name IN (v_obj_draft_nested, v_obj_draft_bad);
-    GET DIAGNOSTICS v_cnt = ROW_COUNT;
-    v_res := v_res || jsonb_build_array(jsonb_build_object(
-      'r','ADMIN','c','storage DELETE nested/malformed cleanup allowed','e','2 rows','a',v_cnt::text || ' rows',
-      's',CASE WHEN v_cnt = 2 THEN 'PASS' ELSE 'FAIL' END
-    ));
+    BEGIN
+      DELETE FROM storage.objects
+      WHERE bucket_id = 'accommodation-images'
+        AND name IN (v_obj_draft_nested, v_obj_draft_bad);
+      GET DIAGNOSTICS v_cnt = ROW_COUNT;
+      v_res := v_res || jsonb_build_array(jsonb_build_object(
+        'r','ADMIN','c','storage DELETE nested/malformed cleanup allowed','e','2 rows','a',v_cnt::text || ' rows',
+        's',CASE WHEN v_cnt = 2 THEN 'PASS' ELSE 'FAIL' END
+      ));
+    EXCEPTION WHEN insufficient_privilege THEN
+      IF SQLERRM ILIKE '%Direct deletion from storage tables is not allowed%' THEN
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','ADMIN','c','storage DELETE nested/malformed cleanup allowed','e','2 rows','a','SKIP (storage.protect_delete(); test via Storage API)','s','SKIP'
+        ));
+      ELSE
+        v_res := v_res || jsonb_build_array(jsonb_build_object(
+          'r','ADMIN','c','storage DELETE nested/malformed cleanup allowed','e','2 rows','a','42501: ' || SQLERRM,'s','FAIL'
+        ));
+      END IF;
+    END;
 
     DELETE FROM public.accommodation_images WHERE id = v_img_storage_id;
     SELECT count(*) INTO v_cnt FROM public.admin_audit_logs
@@ -968,8 +1161,8 @@ BEGIN
     FROM walk w
     CROSS JOIN LATERAL jsonb_object_keys(
       CASE WHEN jsonb_typeof(w.val) = 'object' THEN w.val ELSE '{}'::jsonb END
-    ) k
-    WHERE lower(k) = ANY (ARRAY['contact_email','contact_phone','email','phone','password','jwt','token','api_key']);
+    ) AS keys(key)
+    WHERE lower(keys.key) = ANY (ARRAY['contact_email','contact_phone','email','phone','password','jwt','token','api_key']);
     v_res := v_res || jsonb_build_array(jsonb_build_object(
       'r','AUDIT','c','Zero PII/secret keys recursively in image audit JSON','e','0','a',v_cnt::text,
       's',CASE WHEN v_cnt = 0 THEN 'PASS' ELSE 'FAIL' END
@@ -1012,6 +1205,10 @@ BEGIN
   SELECT e->>'r', e->>'c', e->>'e', e->>'a', e->>'s'
   FROM jsonb_array_elements(v_res) AS e;
 
+  SELECT count(*) INTO v_skip_cnt
+  FROM phasec2_results
+  WHERE status = 'SKIP';
+
   SELECT count(*),
          string_agg(
            format('[%s] %s => %s', role_tested, check_name, actual),
@@ -1026,7 +1223,11 @@ BEGIN
     'OVERALL',
     'Phase C Batch 2B verification summary',
     '0 failures',
-    CASE WHEN v_fail_cnt = 0 THEN '0 failures (ALL PASS)' ELSE v_fail_cnt::text || ' failure(s)' END,
+    CASE
+      WHEN v_fail_cnt = 0 AND v_skip_cnt = 0 THEN '0 failures (ALL PASS)'
+      WHEN v_fail_cnt = 0 THEN format('0 failures, %s SKIP (test DELETE via Storage API)', v_skip_cnt)
+      ELSE format('%s failure(s), %s SKIP', v_fail_cnt, v_skip_cnt)
+    END,
     CASE WHEN v_fail_cnt = 0 THEN 'PASS' ELSE 'FAIL' END
   );
 

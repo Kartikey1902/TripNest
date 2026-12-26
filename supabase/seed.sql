@@ -199,7 +199,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Kalimpong', '/images/dest-kalimpong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Kalimpong', 'kalimpong', 'Quiet ridge town of orchids, monasteries & sweeping Teesta valleys', 'Quieter and warmer than Darjeeling, Kalimpong invites slow travellers with panoramic ridge viewpoints, flower nurseries, Tibetan handicrafts, and easy access to offbeat villages like Lava and Lolegaon.',
+  'March to May & October to December', '{3,4,5,10,11,12}'::integer[],
+  7000, 16500, 2, 4,
+  27.0594, 88.4695, '/images/dest-kalimpong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Combine Kalimpong with Darjeeling or Gangtok to optimise highway transfer costs.","Visit local cheese dairies and bakeries around the main bazaar."}'::text[], null,
   'https://www.wbtourism.gov.in/', '2026-12-15'::date, '{"nature","budget","balanced","weekend"}'::text[],
   'Bagdogra Airport (IXB) / NJP Railway Station', false, true, 'published'
@@ -218,7 +221,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'kalimpong');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-west-bengal.jpg', 'Kalimpong, West Bengal', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-kalimpong.jpg', 'Kalimpong, West Bengal', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'kalimpong';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'kalimpong');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -564,7 +567,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Puri', '/images/dest-puri.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Puri', 'puri', 'Sacred coastal pilgrimage town beside the Blue Flag Golden Beach', 'One of India’s four sacred Char Dham sites, Puri unites centuries-old Jagannath temple traditions, exquisite Pattachitra craft villages, and wide breezy Bay of Bengal beaches.',
+  'October to March', '{10,11,12,1,2,3}'::integer[],
+  5500, 15000, 2, 4,
+  19.8135, 85.8312, '/images/dest-puri.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Leave phones, bags, and leather items safely at your stay or official locker before entering the temple.","Golden Beach is cleanest and calmest shortly after sunrise."}'::text[], null,
   'https://odishatourism.gov.in/', '2026-12-15'::date, '{"heritage","spiritual","budget","weekend","balanced"}'::text[],
   'Puri Railway Station / Bhubaneswar Airport (BBI, 60 km)', true, false, 'published'
@@ -583,7 +589,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'puri');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-odisha.jpg', 'Puri, Odisha', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-puri.jpg', 'Puri, Odisha', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'puri';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'puri');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -607,7 +613,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Konark', '/images/dest-konark.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Konark', 'konark', 'UNESCO Sun Temple masterpiece & serene Marine Drive coast', 'Built as a colossal stone chariot for the Sun God, Konark’s 13th-century temple is among the finest sculptural wonders in India, connected to Puri by a scenic casuarina-lined coastal highway.',
+  'October to March', '{10,11,12,1,2,3}'::integer[],
+  4800, 12000, 1, 2,
+  19.8876, 86.0945, '/images/dest-konark.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Hire an official ASI guide for an hour to appreciate the astronomical sundial wheels.","Arrive early morning for warm light across the sandstone reliefs."}'::text[], null,
   'https://odishatourism.gov.in/', '2026-12-15'::date, '{"heritage","weekend","budget","balanced"}'::text[],
   'Puri (35 km) / Bhubaneswar Airport (65 km)', false, false, 'published'
@@ -626,7 +635,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'konark');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-odisha.jpg', 'Konark, Odisha', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-konark.jpg', 'Konark, Odisha', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'konark';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'konark');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -742,7 +751,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Shillong', '/images/dest-shillong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Shillong', 'shillong', 'Pine-scented hill capital of live music, lakes & warm cafés', 'Known as the Scotland of the East, Shillong blends rolling pine hills, colonial cottages, soulful indie music culture, emerald Umiam Lake, and effortless access to Meghalaya’s canyons and waterfalls.',
+  'September to May', '{9,10,11,12,1,2,3,4,5}'::integer[],
+  9000, 22000, 2, 4,
+  25.5788, 91.8933, '/images/dest-shillong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Most shops and markets close by 8:00 PM — plan dinners early.","Shared Sumo taxis from Guwahati Railway Station/Airport are economical and frequent."}'::text[], null,
   'https://www.meghalayatourism.in/', '2026-12-15'::date, '{"balanced","nature","comfort","weekend","budget"}'::text[],
   'Guwahati Airport (GAU, ~118 km) / Shillong (SHL)', false, false, 'published'
@@ -761,7 +773,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'shillong');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-meghalaya.jpg', 'Shillong, Meghalaya', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-shillong.jpg', 'Shillong, Meghalaya', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'shillong';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'shillong');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -877,7 +889,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Mawlynnong', '/images/dest-mawlynnong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Mawlynnong', 'mawlynnong', 'Community-led garden village celebrated as Asia’s cleanest', 'Set amid lush betel-nut groves in the East Khasi Hills, Mawlynnong charms visitors with spotless flower-lined pathways, bamboo skywalks overlooking Bangladesh plains, and a nearby single-decker living root bridge.',
+  'October to April', '{10,11,12,1,2,3,4}'::integer[],
+  6800, 15000, 1, 2,
+  25.2022, 91.9163, '/images/dest-mawlynnong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Respect local village guidelines, avoid single-use plastic, and support local homestays.","Easily combined in a single scenic circuit with Dawki and Riwai."}'::text[], null,
   'https://www.meghalayatourism.in/', '2026-12-15'::date, '{"nature","weekend","balanced","budget"}'::text[],
   'Shillong (78 km)', false, true, 'published'
@@ -896,7 +911,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'mawlynnong');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-meghalaya.jpg', 'Mawlynnong, Meghalaya', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-mawlynnong.jpg', 'Mawlynnong, Meghalaya', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'mawlynnong';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'mawlynnong');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -920,7 +935,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Guwahati', '/images/dest-guwahati.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Guwahati', 'guwahati', 'Brahmaputra riverfront gateway of sacred hills & Assam cuisine', 'Straddling the mighty Brahmaputra river, Guwahati serves as Northeast India’s vibrant hub, blending hilltop Kamakhya Temple traditions, river islands, silk bazaars, and soulful Assamese thalis.',
+  'October to April', '{10,11,12,1,2,3,4}'::integer[],
+  5800, 15000, 2, 3,
+  26.1445, 91.7362, '/images/dest-guwahati.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Visit Kamakhya Temple early morning for shorter queues.","Take the Brahmaputra evening river cruise for unbeatable views of the bridge and hills."}'::text[], null,
   'https://tourism.assam.gov.in/', '2026-12-15'::date, '{"spiritual","heritage","balanced","weekend"}'::text[],
   'Lokpriya Gopinath Bordoloi Airport (GAU) / Guwahati Station', false, false, 'published'
@@ -939,7 +957,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'guwahati');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-assam.jpg', 'Guwahati, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-guwahati.jpg', 'Guwahati, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'guwahati';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'guwahati');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -1009,7 +1027,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Majuli', '/images/dest-majuli.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Majuli', 'majuli', 'World’s largest river island of satras, mask-making & slow sunsets', 'Floating in the mighty Brahmaputra, Majuli offers an unforgettable slow-travel rhythm: bicycle rides across rice fields, centuries-old neo-Vaishnavite monasteries (satras), clay mask artisans, and Mising bamboo stilt villages.',
+  'October to March', '{10,11,12,1,2,3}'::integer[],
+  7200, 16500, 2, 3,
+  26.9547, 94.1665, '/images/dest-majuli.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"Check Nimati Ghat ferry timings in advance — morning ferries offer the calmest crossings.","Rent a bicycle locally; flat dirt roads make cycling the best way to see Majuli."}'::text[], null,
   'https://tourism.assam.gov.in/', '2026-12-15'::date, '{"heritage","nature","budget","balanced"}'::text[],
   'Jorhat Airport (JRH) + Nimati Ghat Ferry (~1.5 hr)', false, true, 'published'
@@ -1028,7 +1049,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'majuli');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-assam.jpg', 'Majuli, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-majuli.jpg', 'Majuli, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'majuli';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'majuli');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)
@@ -1052,7 +1073,10 @@ insert into public.destinations (
   is_featured, is_hidden_gem, published_status
 )
 select
-  s.id, c.id, 'Haflong', '/images/dest-haflong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
+  s.id, c.id, 'Haflong', 'haflong', 'Assam’s only hill station of misty lakes & quiet Barail ridges', 'Known as the Switzerland of the East, Haflong is an unspoiled hill retreat in Dima Hasao surrounded by lush blue hills, calm Haflong Lake, hanging bridges, and indigenous Dimasa heritage.',
+  'October to April', '{10,11,12,1,2,3,4}'::integer[],
+  6800, 15500, 2, 3,
+  25.1695, 93.0169, '/images/dest-haflong.jpg', 'TripNest Original Editorial Artwork (Generated, Royalty-Free)',
   '{"The scenic Vistadome train from Guwahati to New Haflong is an experience in itself.","Stay close to the town lakefront for effortless morning walks."}'::text[], null,
   'https://tourism.assam.gov.in/', '2026-12-15'::date, '{"nature","budget","weekend","balanced"}'::text[],
   'New Haflong Railway Station / Silchar Airport (IXS, 100 km)', false, true, 'published'
@@ -1071,7 +1095,7 @@ on conflict (slug) do update set
 
 delete from public.destination_images where destination_id = (select id from public.destinations where slug = 'haflong');
 insert into public.destination_images (destination_id, image_url, caption, display_order, source_name, usage_rights)
-select id, '/images/state-assam.jpg', 'Haflong, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
+select id, '/images/dest-haflong.jpg', 'Haflong, Assam', 0, 'TripNest Original Editorial Artwork (Generated, Royalty-Free)', 'Original TripNest editorial asset — cleared for web & mobile use'
 from public.destinations where slug = 'haflong';
 delete from public.attractions where destination_id = (select id from public.destinations where slug = 'haflong');
 insert into public.attractions (destination_id, name, description, category, visit_duration_hours, latitude, longitude, entry_fee_estimate, best_time_of_day, is_hidden_gem)

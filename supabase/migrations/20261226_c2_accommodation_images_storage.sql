@@ -360,7 +360,7 @@ create policy "storage_acc_images_select" on storage.objects
         and exists (
           select 1
           from public.accommodations a
-          where a.id = public.try_parse_uuid((storage.foldername(name))[1])
+          where a.id = public.try_parse_uuid((storage.foldername(objects.name))[1])
         )
       )
     )
@@ -397,44 +397,115 @@ create policy "storage_acc_images_delete_cms" on storage.objects
   );
 
 -- ----------------------------------------------------------------------------
--- 4B. Fail-closed permissive-policy catalog inspection on storage.objects
---     - Checks ALL commands (SELECT, INSERT, UPDATE, DELETE, ALL) and ALL roles.
---     - Verifies our 3 Batch 2B policies have exact cmd and roles = {authenticated}.
---     - For every other PERMISSIVE policy, requires EVERY applicable clause
---       (qual for SELECT/DELETE, with_check for INSERT, both for UPDATE/ALL) to
---       start with a positive single-bucket equality anchor for a DIFFERENT bucket
---       (e.g., destination-images, profile-images), with zero disjunction/negation.
---     - Does NOT drop or modify any unrelated policy; aborts safely on ambiguity.
+-- 4B. Fail-closed allowlist inspection on storage.objects policies
+--     - Verifies our 3 Batch 2B policies match exact name, cmd, permissive
+--       status ('PERMISSIVE'), and roles ({authenticated}) with no extras.
+--     - For every other PERMISSIVE policy, accepts ONLY the 3 reviewed
+--       non-Batch-2B policies from supabase/schema.sql:
+--         * storage_dest_images_read
+--         * storage_dest_images_write_admin
+--         * storage_profile_images_own
+--     - Uses a pg_temp reference table with identical (bucket_id text, name text)
+--       columns to compare exact PostgreSQL-deparsed policyname, cmd, permissive,
+--       roles, qual, and with_check (immune to boolean negation/equivalence
+--       bypasses and PG version/search_path formatting differences).
+--     - Does NOT drop or modify any unrelated policy; aborts safely on any
+--       unrecognized permissive policy, mismatched allowlisted policy, or
+--       ambiguous catalog state.
 -- ----------------------------------------------------------------------------
 do $$
 declare
+  v_temp_schema text;
+  v_ref_pol_cnt int;
+  v_ours_total_cnt int;
+  v_ours_exact_cnt int;
   v_pol record;
-  v_clauses text[];
-  v_clause text;
-  v_match text[];
+  v_exp record;
+  v_diff text[];
   v_bad text[] := '{}'::text[];
-  v_ours_cnt int;
 begin
-  -- Verify our 3 policies match exact command and role scope
-  select count(*) into v_ours_cnt
+  if to_regprocedure('auth.uid()') is null
+     or to_regprocedure('storage.foldername(text)') is null
+  then
+    raise exception
+      'ABORTING Batch 2B migration: required functions auth.uid() or storage.foldername(text) are missing for policy allowlist verification.';
+  end if;
+
+  -- Verify our 3 Batch 2B policies exist with exact cmd, permissive status, and roles
+  select count(*) into v_ours_total_cnt
+  from pg_policies
+  where schemaname = 'storage'
+    and tablename = 'objects'
+    and policyname in (
+      'storage_acc_images_select',
+      'storage_acc_images_insert_cms',
+      'storage_acc_images_delete_cms'
+    );
+
+  select count(*) into v_ours_exact_cnt
   from pg_policies
   where schemaname = 'storage'
     and tablename = 'objects'
     and (
-      (policyname = 'storage_acc_images_select'     and cmd = 'SELECT' and roles = array['authenticated'::name])
-      or (policyname = 'storage_acc_images_insert_cms' and cmd = 'INSERT' and roles = array['authenticated'::name])
-      or (policyname = 'storage_acc_images_delete_cms' and cmd = 'DELETE' and roles = array['authenticated'::name])
+      (policyname = 'storage_acc_images_select'
+        and cmd = 'SELECT'
+        and permissive = 'PERMISSIVE'
+        and roles = array['authenticated'::name])
+      or (policyname = 'storage_acc_images_insert_cms'
+        and cmd = 'INSERT'
+        and permissive = 'PERMISSIVE'
+        and roles = array['authenticated'::name])
+      or (policyname = 'storage_acc_images_delete_cms'
+        and cmd = 'DELETE'
+        and permissive = 'PERMISSIVE'
+        and roles = array['authenticated'::name])
     );
 
-  if v_ours_cnt <> 3 then
+  if v_ours_total_cnt <> 3 or v_ours_exact_cnt <> 3 then
     raise exception
-      'ABORTING Batch 2B migration: expected exactly 3 scoped Batch 2B storage.objects policies (found %/3).',
-      v_ours_cnt;
+      'ABORTING Batch 2B migration: expected exactly 3 PERMISSIVE authenticated Batch 2B storage.objects policies (total=%, exact=%).',
+      v_ours_total_cnt, v_ours_exact_cnt;
   end if;
 
-  -- Inspect ALL other PERMISSIVE policies on storage.objects (fail-closed)
+  -- Build pg_temp reference policies matching supabase/schema.sql verbatim
+  drop table if exists pg_temp._c2_policy_ref;
+  create temp table _c2_policy_ref (
+    bucket_id text,
+    name text
+  ) on commit drop;
+
+  create policy "storage_dest_images_read" on pg_temp._c2_policy_ref
+    for select using (bucket_id = 'destination-images');
+
+  create policy "storage_dest_images_write_admin" on pg_temp._c2_policy_ref
+    for all using (bucket_id = 'destination-images' and public.is_admin())
+    with check (bucket_id = 'destination-images' and public.is_admin());
+
+  create policy "storage_profile_images_own" on pg_temp._c2_policy_ref
+    for all using (
+      bucket_id = 'profile-images' and auth.uid()::text = (storage.foldername(name))[1]
+    ) with check (
+      bucket_id = 'profile-images' and auth.uid()::text = (storage.foldername(name))[1]
+    );
+
+  select nspname into v_temp_schema
+  from pg_namespace
+  where oid = pg_my_temp_schema();
+
+  select count(*) into v_ref_pol_cnt
+  from pg_policies
+  where schemaname = v_temp_schema
+    and tablename = '_c2_policy_ref';
+
+  if v_temp_schema is null or v_ref_pol_cnt <> 3 then
+    raise exception
+      'ABORTING Batch 2B migration: could not load 3 reference policies from pg_temp._c2_policy_ref (schema=%, count=%).',
+      coalesce(v_temp_schema, '<null>'), coalesce(v_ref_pol_cnt, -1);
+  end if;
+
+  -- Inspect ALL other PERMISSIVE policies on storage.objects against strict allowlist
   for v_pol in
-    select policyname, cmd, roles, qual, with_check
+    select policyname, cmd, permissive, roles, qual, with_check
     from pg_policies
     where schemaname = 'storage'
       and tablename = 'objects'
@@ -446,32 +517,44 @@ begin
       )
     order by policyname
   loop
-    v_clauses := case v_pol.cmd
-      when 'SELECT' then array[v_pol.qual]
-      when 'DELETE' then array[v_pol.qual]
-      when 'INSERT' then array[v_pol.with_check]
-      else array[v_pol.qual, coalesce(v_pol.with_check, v_pol.qual)] -- UPDATE / ALL
-    end;
+    select policyname, cmd, permissive, roles, qual, with_check
+      into v_exp
+    from pg_policies
+    where schemaname = v_temp_schema
+      and tablename = '_c2_policy_ref'
+      and policyname = v_pol.policyname;
 
-    foreach v_clause in array v_clauses loop
-      if v_clause is null then
-        v_bad := array_append(v_bad, v_pol.policyname || ' (' || v_pol.cmd || ': null clause)');
-      elsif lower(v_clause) like '%accommodation-images%' then
-        v_bad := array_append(v_bad, v_pol.policyname || ' (' || v_pol.cmd || ': references accommodation-images)');
-      elsif v_clause ~* '\y(or|not)\y' or v_clause ~* '(<>|!=|\many\s*\(|\min\s*\()' then
-        v_bad := array_append(v_bad, v_pol.policyname || ' (' || v_pol.cmd || ': broad/ambiguous predicate)');
-      else
-        v_match := regexp_match(v_clause, '^\(*\s*bucket_id\s*=\s*''([^'']+)''(::text)?');
-        if v_match is null or v_match[1] = 'accommodation-images' then
-          v_bad := array_append(v_bad, v_pol.policyname || ' (' || v_pol.cmd || ': missing safe other-bucket anchor)');
-        end if;
+    if not found then
+      v_bad := array_append(v_bad, v_pol.policyname || ' (unrecognized permissive policy)');
+    else
+      v_diff := '{}'::text[];
+      if v_pol.cmd is distinct from v_exp.cmd then
+        v_diff := array_append(v_diff, format('cmd=%s expected=%s', v_pol.cmd, v_exp.cmd));
       end if;
-    end loop;
+      if v_pol.permissive is distinct from v_exp.permissive then
+        v_diff := array_append(v_diff, format('permissive=%s expected=%s', v_pol.permissive, v_exp.permissive));
+      end if;
+      if v_pol.roles is distinct from v_exp.roles then
+        v_diff := array_append(v_diff, format('roles=%s expected=%s', v_pol.roles, v_exp.roles));
+      end if;
+      if v_pol.qual is distinct from v_exp.qual then
+        v_diff := array_append(v_diff, 'qual mismatch');
+      end if;
+      if v_pol.with_check is distinct from v_exp.with_check then
+        v_diff := array_append(v_diff, 'with_check mismatch');
+      end if;
+
+      if cardinality(v_diff) > 0 then
+        v_bad := array_append(v_bad, v_pol.policyname || ' (' || array_to_string(v_diff, '; ') || ')');
+      end if;
+    end if;
   end loop;
+
+  drop table if exists pg_temp._c2_policy_ref;
 
   if cardinality(v_bad) > 0 then
     raise exception
-      'ABORTING Batch 2B migration: potentially permissive or ambiguous storage.objects '
+      'ABORTING Batch 2B migration: non-allowlisted or mismatched permissive storage.objects '
       'policy/policies require manual review: %',
       array_to_string(v_bad, ', ');
   end if;
