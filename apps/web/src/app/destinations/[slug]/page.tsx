@@ -45,6 +45,7 @@ import { useApp } from '@/components/AppProvider';
 import { MapEmbed } from '@/components/MapEmbed';
 import { DestinationCard } from '@/components/DestinationCard';
 import { PackingChecklist } from '@/components/PackingChecklist';
+import { PublicAccommodationsSection } from '@/components/PublicAccommodationsSection';
 import { WeatherWidget } from '@/components/WeatherWidget';
 import { WEB_AFFILIATE_CONFIG } from '@/lib/affiliates';
 
@@ -464,6 +465,12 @@ export default function DestinationDetailPage({
                 </div>
               </section>
             )}
+
+            {/* Verified Public Accommodations (Batch 3: hidden when successful query is empty) */}
+            <PublicAccommodationsSection
+              destinationSlug={destination.slug}
+              destinationName={destination.name}
+            />
 
             {/* Seasons & Budget Tiers */}
             {fullGuide && (

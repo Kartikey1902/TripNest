@@ -23,7 +23,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/planner.test.ts src/accommodationImages.test.ts"
+    "test": "node --experimental-strip-types --test src/planner.test.ts src/accommodationImages.test.ts src/publicAccommodations.test.ts"
   },
   "devDependencies": {
     "typescript": "^5.7.2"

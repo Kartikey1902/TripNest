@@ -380,3 +380,59 @@ export interface StorageAccommodationImage extends AccommodationImageBase {
 }
 
 export type AccommodationImage = ExternalAccommodationImage | StorageAccommodationImage;
+
+// ============================================================================
+// Phase D: Public Read-Only Accommodation Contract (URL-backed images only)
+// Mirrors public.public_accommodations — never includes partner_id,
+// verified_source, is_sample_data, listing_status, or private Storage metadata.
+// ============================================================================
+
+export interface PublicAccommodation {
+  id: string;
+  destinationId: string;
+  destinationSlug: string;
+  name: string;
+  slug: string;
+  category: AccommodationCategory;
+  addressLine: string | null;
+  locality: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  description: string;
+  amenities: string[];
+  priceRangeLabel: AccommodationPriceRange | null;
+  indicativePriceMin: number | null;
+  indicativePriceMax: number | null;
+  currency: string;
+  bookingProvider: string | null;
+  externalWebsiteUrl: string | null;
+  bookingUrl: string | null;
+  contactPhone: string | null;
+  contactEmail: string | null;
+  contactAuthorized: boolean;
+  coverImageUrl: string | null;
+  coverImageSource: string | null;
+  isFeatured: boolean;
+  isSponsored: boolean;
+  isVerified: true;
+  lastVerifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicAccommodationImage {
+  id: string;
+  accommodationId: string;
+  imageUrl: string;
+  caption: string | null;
+  sourceName: string;
+  usageRights: string;
+  displayOrder: number;
+  createdAt: string;
+}
+
+export interface PublicImageSelection {
+  url: string;
+  source: string | null;
+  caption: string | null;
+}

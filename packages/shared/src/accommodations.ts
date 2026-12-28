@@ -9,6 +9,9 @@ import type {
   ExternalAccommodationImage,
   PartnerStatus,
   PartnerType,
+  PublicAccommodation,
+  PublicAccommodationImage,
+  PublicImageSelection,
   StorageAccommodationImage,
 } from './types';
 
@@ -608,4 +611,635 @@ export function buildAccommodationStoragePath(
     return { ok: false, error: `Unsupported image extension "${ext}".` };
   }
   return { ok: true, path: `${accommodationId}/${objectId}.${ext}` };
+}
+
+// ============================================================================
+// Phase D Batch 1: Strict Public Accommodation Contract, Mappers & Helpers
+// (URL-backed images only; never exposes private partner/governance/Storage fields)
+// ============================================================================
+
+export type MapPublicAccommodationResult =
+  | { ok: true; data: PublicAccommodation }
+  | { ok: false; error: string };
+
+export type MapPublicAccommodationImageResult =
+  | { ok: true; data: PublicAccommodationImage }
+  | { ok: false; error: string };
+
+const ACCOMMODATION_CATEGORY_SET = new Set<AccommodationCategory>(
+  ACCOMMODATION_CATEGORIES.map((c) => c.value)
+);
+const ACCOMMODATION_PRICE_RANGE_SET = new Set<AccommodationPriceRange>(
+  ACCOMMODATION_PRICE_RANGES.map((p) => p.value)
+);
+const ISO_CURRENCY_RE = /^[A-Z]{3}$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const APPROVED_PUBLIC_IMAGE_PREFIXES = ['/images/'] as const;
+const PATH_TRAVERSAL_SEGMENT_RE = /(?:^|\/)\.\.(?:\/|$)/;
+const ENCODED_SLASH_OR_BACKSLASH_RE = /%2f|%5c/i;
+const PRIVATE_STORAGE_URL_PATH_RE =
+  /\/storage\/v1\/(?:object|render\/image)\/(?:authenticated|sign)(?:\/|$)|\/storage\/v1\/(?:object|render\/image)\/(?:public\/)?accommodation-images(?:\/|$)|\/storage\/v1\/.*accommodation-images/i;
+const LEADING_SLASH_STORAGE_PATH_RE =
+  /^\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp|avif)$/i;
+
+const MAX_PATH_DECODE_PASSES = 6;
+const PERCENT_ENCODED_BYTE_RE = /%[0-9a-fA-F]{2}/;
+
+function hasUnsafePathPatterns(candidate: string): boolean {
+  if (candidate.includes('\\') || CONTROL_OR_WHITESPACE_RE.test(candidate)) return true;
+  if (ENCODED_SLASH_OR_BACKSLASH_RE.test(candidate)) return true;
+  if (PATH_TRAVERSAL_SEGMENT_RE.test(candidate)) return true;
+  if (PRIVATE_STORAGE_URL_PATH_RE.test(candidate)) return true;
+  if (LEADING_SLASH_STORAGE_PATH_RE.test(candidate)) return true;
+  return false;
+}
+
+function hasUnsafePublicImagePath(candidate: string): boolean {
+  let current = candidate;
+  for (let pass = 0; pass < MAX_PATH_DECODE_PASSES; pass++) {
+    if (hasUnsafePathPatterns(current)) return true;
+
+    if (pass > 0 && !PERCENT_ENCODED_BYTE_RE.test(current)) {
+      return false;
+    }
+
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      // Reject malformed percent-encoding on raw input or mixed valid+malformed multi-encoding
+      return true;
+    }
+
+    if (decoded === current) return false;
+    current = decoded;
+  }
+
+  // Reject payloads still changing or carrying percent-encoded bytes after max decode passes
+  return hasUnsafePathPatterns(current) || PERCENT_ENCODED_BYTE_RE.test(current);
+}
+
+/**
+ * Strict URL-only validator for public accommodation cover and gallery images.
+ * Does NOT replace Phase C's `isValidImagePathOrUrl()` (used by admin workflows).
+ *
+ * Allows:
+ * - HTTPS absolute URLs (excluding private Supabase Storage endpoints, traversal,
+ *   backslashes, credentials, whitespace/control chars, and bare Storage paths).
+ * - Approved root-relative public asset paths under `/images/` without traversal,
+ *   encoded slashes/backslashes, query/hash suffixes, or Storage path patterns.
+ */
+export function isValidPublicAccommodationImageUrl(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || CONTROL_OR_WHITESPACE_RE.test(trimmed)) return false;
+  if (trimmed.includes('\\') || trimmed.startsWith('//')) return false;
+  if (isCanonicalAccommodationStoragePath(trimmed)) return false;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('/.') || trimmed.includes('?') || trimmed.includes('#')) return false;
+    if (!APPROVED_PUBLIC_IMAGE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return false;
+    if (hasUnsafePublicImagePath(trimmed)) return false;
+    return trimmed.length > '/images/'.length;
+  }
+
+  if (!isValidHttpUrl(trimmed)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+
+  // Check raw unparsed pathname before WHATWG URL dot-segment normalization
+  const schemeEnd = trimmed.indexOf('://');
+  const afterScheme = schemeEnd >= 0 ? trimmed.slice(schemeEnd + 3) : '';
+  const pathStart = afterScheme.search(/[/?#]/);
+  const rawInputPath =
+    pathStart === -1 ? '/' : afterScheme.slice(pathStart).split(/[?#]/)[0] || '/';
+
+  if (hasUnsafePublicImagePath(rawInputPath) || hasUnsafePublicImagePath(parsed.pathname)) {
+    return false;
+  }
+  return true;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function readRequiredTrimmed(raw: Record<string, unknown>, key: string): string | null {
+  const value = raw[key];
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readOptionalTrimmed(
+  raw: Record<string, unknown>,
+  key: string
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const value = raw[key];
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value !== 'string') {
+    return { ok: false, error: `Field "${key}" must be a string or null.` };
+  }
+  const trimmed = value.trim();
+  return { ok: true, value: trimmed.length > 0 ? trimmed : null };
+}
+
+function readOptionalUuid(raw: Record<string, unknown>, key: string): string | null {
+  const value = readRequiredTrimmed(raw, key);
+  if (!value) return null;
+  const normalized = value.toLowerCase();
+  return isCanonicalLowerUuid(normalized) ? normalized : null;
+}
+
+function readOptionalCoordinate(
+  raw: Record<string, unknown>,
+  key: string,
+  min: number,
+  max: number
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const value = raw[key];
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    return { ok: false, error: `Field "${key}" must be a finite number between ${min} and ${max}.` };
+  }
+  return { ok: true, value };
+}
+
+function readOptionalNonNegativeInt(
+  raw: Record<string, unknown>,
+  key: string
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const value = raw[key];
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    return { ok: false, error: `Field "${key}" must be a non-negative integer or null.` };
+  }
+  return { ok: true, value };
+}
+
+function readOptionalHttpUrl(
+  raw: Record<string, unknown>,
+  key: string
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const parsed = readOptionalTrimmed(raw, key);
+  if (!parsed.ok || parsed.value === null) return parsed;
+  if (!isValidHttpUrl(parsed.value)) {
+    return { ok: false, error: `Field "${key}" must be a valid http(s) URL.` };
+  }
+  return { ok: true, value: parsed.value };
+}
+
+function readOptionalPublicImageUrl(
+  raw: Record<string, unknown>,
+  key: string
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  const parsed = readOptionalTrimmed(raw, key);
+  if (!parsed.ok || parsed.value === null) return parsed;
+  if (!isValidPublicAccommodationImageUrl(parsed.value)) {
+    return {
+      ok: false,
+      error: `Field "${key}" must be an approved public /images/ path or https:// image URL.`,
+    };
+  }
+  return { ok: true, value: parsed.value };
+}
+
+function isValidIsoDate(value: string): boolean {
+  if (!ISO_DATE_RE.test(value)) return false;
+  const [y, m, d] = value.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+function readRequiredTimestamp(raw: Record<string, unknown>, key: string): string | null {
+  const value = readRequiredTrimmed(raw, key);
+  if (!value) return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+/**
+ * Strictly maps a raw row from public.public_accommodations into PublicAccommodation.
+ *
+ * Security guarantees:
+ * - Rejects ineligible rows (is_verified !== true, or unexpected listing_status !== 'published'
+ *   / is_sample_data === true).
+ * - Constructs a fresh allowlisted object literal so unexpected private columns (partner_id,
+ *   verified_source, is_sample_data, listing_status, storage metadata, etc.) are never exposed.
+ * - Masks contact_phone and contact_email to null whenever contact_authorized !== true.
+ */
+export function mapPublicAccommodationRow(raw: unknown): MapPublicAccommodationResult {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: 'Accommodation row must be a non-null object.' };
+  }
+
+  // Defense-in-depth against ineligible rows if a caller ever passes a wider object
+  if (
+    Object.hasOwn(raw, 'listing_status') &&
+    raw.listing_status !== undefined &&
+    raw.listing_status !== 'published'
+  ) {
+    return { ok: false, error: 'Only published accommodations are allowed in the public contract.' };
+  }
+  if (
+    Object.hasOwn(raw, 'is_sample_data') &&
+    raw.is_sample_data !== undefined &&
+    raw.is_sample_data !== false
+  ) {
+    return { ok: false, error: 'Sample-data accommodations are not allowed in the public contract.' };
+  }
+  if (raw.is_verified !== true) {
+    return { ok: false, error: 'Only verified accommodations are allowed in the public contract.' };
+  }
+
+  const id = readOptionalUuid(raw, 'id');
+  if (!id) return { ok: false, error: 'Field "id" must be a valid UUID.' };
+
+  const destinationId = readOptionalUuid(raw, 'destination_id');
+  if (!destinationId) return { ok: false, error: 'Field "destination_id" must be a valid UUID.' };
+
+  const destinationSlug = readRequiredTrimmed(raw, 'destination_slug')?.toLowerCase() ?? null;
+  if (!destinationSlug || !isValidSlug(destinationSlug)) {
+    return { ok: false, error: 'Field "destination_slug" must be a valid slug.' };
+  }
+
+  const slug = readRequiredTrimmed(raw, 'slug')?.toLowerCase() ?? null;
+  if (!slug || !isValidSlug(slug)) {
+    return { ok: false, error: 'Field "slug" must be a valid slug.' };
+  }
+
+  const name = readRequiredTrimmed(raw, 'name');
+  if (!name) return { ok: false, error: 'Field "name" is required.' };
+
+  const description = readRequiredTrimmed(raw, 'description');
+  if (!description) return { ok: false, error: 'Field "description" is required.' };
+
+  if (typeof raw.category !== 'string' || !ACCOMMODATION_CATEGORY_SET.has(raw.category as AccommodationCategory)) {
+    return { ok: false, error: 'Field "category" is invalid.' };
+  }
+  const category = raw.category as AccommodationCategory;
+
+  const addressLine = readOptionalTrimmed(raw, 'address_line');
+  if (!addressLine.ok) return addressLine;
+
+  const locality = readOptionalTrimmed(raw, 'locality');
+  if (!locality.ok) return locality;
+
+  const latitude = readOptionalCoordinate(raw, 'latitude', -90, 90);
+  if (!latitude.ok) return latitude;
+
+  const longitude = readOptionalCoordinate(raw, 'longitude', -180, 180);
+  if (!longitude.ok) return longitude;
+
+  let amenities: string[] = [];
+  if (raw.amenities !== null && raw.amenities !== undefined) {
+    if (!Array.isArray(raw.amenities)) {
+      return { ok: false, error: 'Field "amenities" must be an array of strings.' };
+    }
+    for (const item of raw.amenities) {
+      if (typeof item !== 'string') {
+        return { ok: false, error: 'Field "amenities" must contain only strings.' };
+      }
+      const trimmed = item.trim();
+      if (trimmed) amenities.push(trimmed);
+    }
+  }
+
+  let priceRangeLabel: AccommodationPriceRange | null = null;
+  if (raw.price_range_label !== null && raw.price_range_label !== undefined) {
+    if (typeof raw.price_range_label !== 'string') {
+      return { ok: false, error: 'Field "price_range_label" must be a string or null.' };
+    }
+    const trimmed = raw.price_range_label.trim();
+    if (trimmed) {
+      if (!ACCOMMODATION_PRICE_RANGE_SET.has(trimmed as AccommodationPriceRange)) {
+        return { ok: false, error: 'Field "price_range_label" is invalid.' };
+      }
+      priceRangeLabel = trimmed as AccommodationPriceRange;
+    }
+  }
+
+  const priceMin = readOptionalNonNegativeInt(raw, 'indicative_price_min');
+  if (!priceMin.ok) return priceMin;
+
+  const priceMax = readOptionalNonNegativeInt(raw, 'indicative_price_max');
+  if (!priceMax.ok) return priceMax;
+
+  if (priceMin.value !== null && priceMax.value !== null && priceMax.value < priceMin.value) {
+    return { ok: false, error: 'Field "indicative_price_max" must be >= "indicative_price_min".' };
+  }
+
+  let currency = 'INR';
+  if (raw.currency !== null && raw.currency !== undefined) {
+    if (typeof raw.currency !== 'string') {
+      return { ok: false, error: 'Field "currency" must be a 3-letter ISO code.' };
+    }
+    const normalizedCurrency = raw.currency.trim().toUpperCase();
+    if (!ISO_CURRENCY_RE.test(normalizedCurrency)) {
+      return { ok: false, error: 'Field "currency" must be a 3-letter ISO code.' };
+    }
+    currency = normalizedCurrency;
+  }
+
+  const bookingProvider = readOptionalTrimmed(raw, 'booking_provider');
+  if (!bookingProvider.ok) return bookingProvider;
+
+  const externalWebsiteUrl = readOptionalHttpUrl(raw, 'external_website_url');
+  if (!externalWebsiteUrl.ok) return externalWebsiteUrl;
+
+  const bookingUrl = readOptionalHttpUrl(raw, 'booking_url');
+  if (!bookingUrl.ok) return bookingUrl;
+
+  if (typeof raw.contact_authorized !== 'boolean') {
+    return { ok: false, error: 'Field "contact_authorized" must be a boolean.' };
+  }
+  const contactAuthorized = raw.contact_authorized;
+
+  const rawPhone = readOptionalTrimmed(raw, 'contact_phone');
+  if (!rawPhone.ok) return rawPhone;
+
+  const rawEmail = readOptionalTrimmed(raw, 'contact_email');
+  if (!rawEmail.ok) return rawEmail;
+
+  // Always mask contact fields unless explicitly authorized for public display
+  const contactPhone = contactAuthorized ? rawPhone.value : null;
+  const contactEmail = contactAuthorized ? rawEmail.value : null;
+
+  const coverImageUrl = readOptionalPublicImageUrl(raw, 'cover_image_url');
+  if (!coverImageUrl.ok) return coverImageUrl;
+
+  const coverImageSource = readOptionalTrimmed(raw, 'cover_image_source');
+  if (!coverImageSource.ok) return coverImageSource;
+
+  if (typeof raw.is_featured !== 'boolean') {
+    return { ok: false, error: 'Field "is_featured" must be a boolean.' };
+  }
+  if (typeof raw.is_sponsored !== 'boolean') {
+    return { ok: false, error: 'Field "is_sponsored" must be a boolean.' };
+  }
+
+  const lastVerifiedAtRaw = readOptionalTrimmed(raw, 'last_verified_at');
+  if (!lastVerifiedAtRaw.ok) return lastVerifiedAtRaw;
+  if (lastVerifiedAtRaw.value !== null && !isValidIsoDate(lastVerifiedAtRaw.value)) {
+    return { ok: false, error: 'Field "last_verified_at" must be a valid YYYY-MM-DD date or null.' };
+  }
+
+  const createdAt = readRequiredTimestamp(raw, 'created_at');
+  if (!createdAt) return { ok: false, error: 'Field "created_at" must be a valid timestamp.' };
+
+  const updatedAt = readRequiredTimestamp(raw, 'updated_at');
+  if (!updatedAt) return { ok: false, error: 'Field "updated_at" must be a valid timestamp.' };
+
+  return {
+    ok: true,
+    data: {
+      id,
+      destinationId,
+      destinationSlug,
+      name,
+      slug,
+      category,
+      addressLine: addressLine.value,
+      locality: locality.value,
+      latitude: latitude.value,
+      longitude: longitude.value,
+      description,
+      amenities,
+      priceRangeLabel,
+      indicativePriceMin: priceMin.value,
+      indicativePriceMax: priceMax.value,
+      currency,
+      bookingProvider: bookingProvider.value,
+      externalWebsiteUrl: externalWebsiteUrl.value,
+      bookingUrl: bookingUrl.value,
+      contactPhone,
+      contactEmail,
+      contactAuthorized,
+      coverImageUrl: coverImageUrl.value,
+      coverImageSource: coverImageSource.value,
+      isFeatured: raw.is_featured,
+      isSponsored: raw.is_sponsored,
+      isVerified: true,
+      lastVerifiedAt: lastVerifiedAtRaw.value,
+      createdAt,
+      updatedAt,
+    },
+  };
+}
+
+/**
+ * Strictly maps a URL-backed public.accommodation_images row into PublicAccommodationImage.
+ *
+ * Security guarantees:
+ * - Rejects Storage-backed rows (any populated storage_path / mime_type / file_size_bytes)
+ *   so private Storage paths are never exposed as public image URLs.
+ * - Constructs a fresh allowlisted object literal omitting internal fields.
+ */
+export function mapPublicAccommodationImageRow(raw: unknown): MapPublicAccommodationImageResult {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: 'Accommodation image row must be a non-null object.' };
+  }
+
+  const hasStorageMeta =
+    (raw.storage_path !== null && raw.storage_path !== undefined) ||
+    (raw.mime_type !== null && raw.mime_type !== undefined) ||
+    (raw.file_size_bytes !== null && raw.file_size_bytes !== undefined);
+
+  if (hasStorageMeta) {
+    return {
+      ok: false,
+      error: 'Storage-backed accommodation images are not eligible for public URL delivery.',
+    };
+  }
+
+  const id = readOptionalUuid(raw, 'id');
+  if (!id) return { ok: false, error: 'Field "id" must be a valid UUID.' };
+
+  const accommodationId = readOptionalUuid(raw, 'accommodation_id');
+  if (!accommodationId) return { ok: false, error: 'Field "accommodation_id" must be a valid UUID.' };
+
+  const imageUrl = readOptionalPublicImageUrl(raw, 'image_url');
+  if (!imageUrl.ok) return imageUrl;
+  if (!imageUrl.value) {
+    return { ok: false, error: 'Public accommodation image requires a valid URL-backed "image_url".' };
+  }
+
+  const caption = readOptionalTrimmed(raw, 'caption');
+  if (!caption.ok) return caption;
+
+  const sourceName = readRequiredTrimmed(raw, 'source_name');
+  if (!sourceName) return { ok: false, error: 'Field "source_name" is required.' };
+
+  const usageRights = readRequiredTrimmed(raw, 'usage_rights');
+  if (!usageRights) return { ok: false, error: 'Field "usage_rights" is required.' };
+
+  if (typeof raw.display_order !== 'number') {
+    return { ok: false, error: 'Field "display_order" must be a non-negative integer.' };
+  }
+  const orderErr = validateDisplayOrder(raw.display_order);
+  if (orderErr) return { ok: false, error: orderErr };
+
+  const createdAt = readRequiredTimestamp(raw, 'created_at');
+  if (!createdAt) return { ok: false, error: 'Field "created_at" must be a valid timestamp.' };
+
+  return {
+    ok: true,
+    data: {
+      id,
+      accommodationId,
+      imageUrl: imageUrl.value,
+      caption: caption.value,
+      sourceName,
+      usageRights,
+      displayOrder: raw.display_order,
+      createdAt,
+    },
+  };
+}
+
+/**
+ * Deterministic public accommodation sorting (never mutates input):
+ * 1. Featured first
+ * 2. Sponsored next
+ * 3. Name ascending (case-insensitive, then exact code-point, slug, and id tie-breakers)
+ */
+export function sortPublicAccommodations(
+  items: readonly PublicAccommodation[]
+): PublicAccommodation[] {
+  return [...items].sort((a, b) => {
+    if (a.isFeatured !== b.isFeatured) return a.isFeatured ? -1 : 1;
+    if (a.isSponsored !== b.isSponsored) return a.isSponsored ? -1 : 1;
+    const nameCmp = a.name.localeCompare(b.name, 'en', { sensitivity: 'base' });
+    if (nameCmp !== 0) return nameCmp;
+    if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+    if (a.slug !== b.slug) return a.slug < b.slug ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+export function sortPublicAccommodationImages(
+  images: readonly PublicAccommodationImage[]
+): PublicAccommodationImage[] {
+  return sortAccommodationImages(images);
+}
+
+export function getAccommodationCategoryLabel(category: AccommodationCategory): string {
+  const match = ACCOMMODATION_CATEGORIES.find((c) => c.value === category);
+  if (match) return match.label;
+  return category
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function getAccommodationPriceRangeLabel(
+  priceRange: AccommodationPriceRange | null | undefined
+): string | null {
+  if (!priceRange) return null;
+  const match = ACCOMMODATION_PRICE_RANGES.find((p) => p.value === priceRange);
+  return match ? match.label : null;
+}
+
+function formatCurrencyWhole(amount: number, currency: string): string | null {
+  const normalized = currency.trim().toUpperCase();
+  if (!ISO_CURRENCY_RE.test(normalized)) return null;
+  const locale = normalized === 'INR' ? 'en-IN' : 'en';
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: normalized,
+      maximumFractionDigits: 0,
+    }).format(Math.round(amount));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Formats an indicative (non-live) price range with an explicit "(indicative)" qualifier.
+ * Returns null if values are absent or invalid.
+ */
+export function formatIndicativePriceRange(
+  min: number | null | undefined,
+  max: number | null | undefined,
+  currency: string = 'INR'
+): string | null {
+  const hasMin = min !== null && min !== undefined;
+  const hasMax = max !== null && max !== undefined;
+  if (!hasMin && !hasMax) return null;
+
+  if (hasMin && (typeof min !== 'number' || !Number.isFinite(min) || min < 0)) return null;
+  if (hasMax && (typeof max !== 'number' || !Number.isFinite(max) || max < 0)) return null;
+  if (hasMin && hasMax && (max as number) < (min as number)) return null;
+
+  if (hasMin && hasMax) {
+    const fMin = formatCurrencyWhole(min as number, currency);
+    const fMax = formatCurrencyWhole(max as number, currency);
+    if (!fMin || !fMax) return null;
+    return min === max ? `${fMin} (indicative)` : `${fMin} – ${fMax} (indicative)`;
+  }
+
+  if (hasMin) {
+    const fMin = formatCurrencyWhole(min as number, currency);
+    return fMin ? `From ${fMin} (indicative)` : null;
+  }
+
+  const fMax = formatCurrencyWhole(max as number, currency);
+  return fMax ? `Up to ${fMax} (indicative)` : null;
+}
+
+export function formatAccommodationLocality(
+  locality: string | null | undefined,
+  addressLine: string | null | undefined
+): string | null {
+  const cleanLocality = typeof locality === 'string' ? locality.trim() : '';
+  if (cleanLocality) return cleanLocality;
+  const cleanAddress = typeof addressLine === 'string' ? addressLine.trim() : '';
+  return cleanAddress || null;
+}
+
+/**
+ * Selects the safest valid URL-backed image for a public accommodation card.
+ * Never returns Storage paths or editorial placeholder images.
+ */
+export function selectPublicAccommodationCover(
+  accommodation: Pick<PublicAccommodation, 'coverImageUrl' | 'coverImageSource'>,
+  galleryImages: readonly PublicAccommodationImage[] = []
+): PublicImageSelection | null {
+  if (
+    typeof accommodation.coverImageUrl === 'string' &&
+    isValidPublicAccommodationImageUrl(accommodation.coverImageUrl)
+  ) {
+    const trimmedSource =
+      typeof accommodation.coverImageSource === 'string' && accommodation.coverImageSource.trim()
+        ? accommodation.coverImageSource.trim()
+        : null;
+    return {
+      url: accommodation.coverImageUrl.trim(),
+      source: trimmedSource,
+      caption: null,
+    };
+  }
+
+  const ordered = sortPublicAccommodationImages(galleryImages);
+  for (const img of ordered) {
+    if (typeof img.imageUrl === 'string' && isValidPublicAccommodationImageUrl(img.imageUrl)) {
+      return {
+        url: img.imageUrl.trim(),
+        source: img.sourceName.trim() || null,
+        caption: img.caption ? img.caption.trim() || null : null,
+      };
+    }
+  }
+
+  return null;
 }
